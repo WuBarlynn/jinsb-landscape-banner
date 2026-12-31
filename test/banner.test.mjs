@@ -17,7 +17,7 @@ class Obj {
   class() { return this.name; }
   isEqual_(value) { return this === value; }
   isKindOfClass_(name) { return this.name === name; }
-  respondsToSelector_(sel) { return typeof this[sel] === "function"; }
+  respondsToSelector_(sel) { return typeof this[sel] === "function" || typeof this[sel.replaceAll(":", "_")] === "function"; }
   call(sel, ...args) { return this[sel](...args); }
 }
 
@@ -26,8 +26,14 @@ class View extends Obj {
     super(name);
     this.value = text;
     this.children = [];
-    this.shape = { setCornerRadius_: n => this.radius = n, setBorderWidth_() {},
-      setBorderColor_() {}, mask: () => this.mask };
+    this.animations = new Map();
+    this.shape = new Obj("CALayer", {
+      setCornerRadius_: n => this.radius = n, setBorderWidth_() {}, setBorderColor_() {},
+      mask: () => this.mask, sublayers: () => this.children.map(v => v.shape),
+      animationForKey_: key => this.animations.get(key),
+      addAnimation_forKey_: (a, key) => this.animations.set(key, a),
+      removeAnimationForKey_: key => this.animations.delete(key)
+    });
     this.rect = [0, 0, 480, 86];
     this.mask = null;
   }
@@ -47,25 +53,39 @@ class View extends Obj {
   isHidden() { return !!this.hidden; }
   alpha() { return this.opacity ?? 1; }
   maskView() { return this.mask; }
-  setMaskView_(v) { this.mask = v; }
+  setMaskView_() { throw Error("must not mask glass ancestors"); }
   setUserInteractionEnabled_(on) { this.interactive = on; }
   setAccessibilityElementsHidden_() {}
   setClipsToBounds_() {}
   setContentMode_() {}
   setTintColor_() {}
-  setTextColor_() {}
+  setTextColor_(color) { this.textColor = color; }
   setLineBreakMode_(n) { this.mode = n; }
   setNumberOfLines_(n) { this.lines = n; }
   setFont_(font) { this.font = font; }
   setImage_(v) { this.image = v; }
   setBackgroundColor_(v) { this.color = v; }
+  backgroundColor() { return this.color ?? null; }
   text() { return this.value; }
   setText_(v) { this.value = v; }
   sizeThatFits_() { return [this.value.length * this.font, this.font + 3]; }
   convertPoint_fromView_(point) { return [point[0] - this.rect[0], point[1] - this.rect[1]]; }
 }
 
-function setup() {
+class EffectView extends View {
+  constructor() {
+    super("UIVisualEffectView");
+    this.content = super.addSubview_(new View("ContentView"));
+  }
+  initWithEffect_(effect) { this.material = effect; return this; }
+  effect() { return this.material; }
+  contentView() { return this.content; }
+  setCornerConfiguration_(config) { this.corners = config; }
+  setOverrideUserInterfaceStyle_(style) { this.style = style; }
+  addSubview_() { throw Error("put the labels inside contentView"); }
+}
+
+function setup(glass = "available") {
   const hooks = new Map(), timers = [], logs = [];
   const win = new View("UIWindow");
   const parent = win.addSubview_(new View(PARENT));
@@ -89,17 +109,33 @@ function setup() {
   root.notificationContentView = () => content;
   const app = new Obj("SpringBoard", { activeInterfaceOrientation: () => state.orientation });
   const manager = new Obj("Lock", { isUILocked: () => state.locked });
-  const color = (w, a) => ({ w, a, CGColor: () => w });
+  const color = (w, a) => new Obj("UIColor", { w, a, CGColor: () => w });
   const types = {
     UIApplication: new Obj("App", { sharedApplication: () => app }),
     SBLockScreenManager: new Obj("Lock", { sharedInstance: () => manager }),
-    UIColor: { blackColor: () => color(0, 1), colorWithWhite_alpha_: color },
+    UIColor: { colorWithWhite_alpha_: color, clearColor: () => color(0, 0),
+      labelColor: () => "label", secondaryLabelColor: () => "secondary" },
+    UIGlassEffect: new Obj("UIGlassEffect", {
+      "effectWithStyle:": style => new Obj("UIGlassEffect", { style }),
+      effectWithStyle_(style) { return this["effectWithStyle:"](style); }
+    }),
+    UICornerConfiguration: new Obj("Corners", { capsuleConfiguration: () => "capsule" }),
+    UIVisualEffectView: { alloc: () => new EffectView() },
+    CABasicAnimation: { animationWithKeyPath_: path => ({
+      path, setFromValue_(v) { this.from = v; }, setToValue_(v) { this.to = v; },
+      setDuration_(v) { this.duration = v; }, setSpeed_(v) { this.speed = v; },
+      setTimeOffset_(v) { this.offset = v; }
+    }) },
     UIFont: { systemFontOfSize_: n => n, boldSystemFontOfSize_: n => n },
     UIImage: new Obj("Image", { systemImageNamed_: () => "bell",
       "_applicationIconImageForBundleIdentifier:format:scale:": id => id })
   };
+  if (glass === "missing") types.UIGlassEffect = null;
+  if (glass === "noCorners") types.UICornerConfiguration = null;
+  if (glass === "throws") types.UIVisualEffectView.alloc = () => { throw Error("unavailable"); };
+  if (glass === "nil") types.UIGlassEffect.effectWithStyle_ = () => null;
   runInNewContext(js, {
-    cls: name => types[name] ?? { alloc: () => new View(name) },
+    cls: name => Object.hasOwn(types, name) ? types[name] : { alloc: () => new View(name) },
     pref: key => prefs[key], log: line => logs.push(line),
     device: { scale: 3, system: "27.0" }, views: () => [root],
     after: (_, callback) => timers.push(callback),
@@ -116,26 +152,40 @@ function setup() {
   state.appear = () => state.call(vc, "viewDidAppear:");
   state.inside = (view, point, answer = true) => state.call(view, "pointInside:withEvent:", answer, point);
   state.card = () => {
-    assert.ok(root.mask, logs.join("\n"));
-    return root.children[1];
+    assert.equal(root.mask, null);
+    assert.ok(root.children.length > 1, logs.join("\n"));
+    return root.children.at(-1);
   };
-  state.stock = () => { assert.equal(root.mask, null); assert.deepEqual(root.children, [content]); };
+  state.fields = () => (state.card().content || state.card()).children;
+  state.stock = () => {
+    assert.equal(root.mask, null);
+    assert.deepEqual(root.children, [content]);
+    assert.equal(content.animations.size, 0);
+  };
   return state;
 }
 
-test("landscape left/right render one opaque, rounded, single-line card", () => {
+test("landscape creates one native regular glass capsule with dynamic text in its contentView", () => {
   for (const o of [3, 4]) {
     const s = setup();
     s.orientation = o;
     s.layout();
     s.layout();
-    const card = s.card(), [icon, title, body] = card.children;
-    assert.equal(card.color.a, 1);
-    assert.equal(card.radius, 15);
+    const card = s.card(), [icon, title, body] = s.fields();
+    assert.equal(card.name, "UIVisualEffectView");
+    assert.equal(card.effect().name, "UIGlassEffect");
+    assert.equal(card.effect().style, 0);
+    assert.equal(card.corners, "capsule");
+    assert.equal(card.color, undefined);
+    assert.equal(card.style, 0);
+    assert.equal(title.textColor, "label");
+    assert.equal(body.textColor, "secondary");
+    assert.equal(card.animations.size, 0);
+    assert.match(s.logs.join(" "), /已启用原生液态玻璃/);
     assert.equal(card.interactive, false);
     assert.equal(card.rect[3], 30);
     assert.ok(card.rect[2] <= 340);
-    assert.deepEqual(card.rect, s.root.mask.rect);
+    assert.equal(s.root.mask, null);
     assert.equal(icon.image, "test.chat");
     assert.equal(title.value, "小林");
     assert.equal(body.value, "到门口了。 你在哪？");
@@ -202,15 +252,18 @@ test("bound changes, long text, live preferences, in-place replacement", () => {
   s.prefs.width = 200; s.prefs.height = 100; s.prefs.appearance = "深色";
   s.change();
   assert.deepEqual(card.rect, [130, 0, 220, 40]);
-  assert.equal(card.color.w, 0.13);
+  assert.equal(card.style, 2);
+  s.prefs.appearance = "浅色";
+  s.change();
+  assert.equal(card.style, 1);
   s.prefs.showBody = false;
   s.change();
-  assert.equal(card.children[2].value, "");
+  assert.equal(s.fields()[2].value, "");
   s.bundle = "test.mail"; s.title.value = "新标题";
   s.root.rect[2] = 180;
   s.layout();
-  assert.equal(card.children[0].image, "test.mail");
-  assert.equal(card.children[1].value, "新标题");
+  assert.equal(s.fields()[0].image, "test.mail");
+  assert.equal(s.fields()[1].value, "新标题");
   assert.ok(card.rect[2] <= 180);
   assert.equal(s.card(), card);
 });
@@ -219,7 +272,7 @@ test("hidden content stays hidden, no raw request reads, no text logs", () => {
   const s = setup();
   s.body.hidden = true;
   s.layout();
-  assert.equal(s.card().children[2].value, "");
+  assert.equal(s.fields()[2].value, "");
   s.content.hidden = true;
   s.layout(); s.stock();
   assert.equal(s.rawReads, 0);
@@ -252,7 +305,11 @@ test("do not overwrite masks or leave a partial card after a bridge failure", ()
   s.layout();
   assert.equal(s.root.mask.name, "NativeMask");
   s.root.mask = null;
-  s.root.setMaskView_ = () => { throw Error("bridge failed"); };
+  s.parent.mask = new View("ParentMask");
+  s.layout(); s.stock();
+  assert.equal(s.parent.mask.name, "ParentMask");
+  s.parent.mask = null;
+  s.content.shape.addAnimation_forKey_ = () => { throw Error("bridge failed"); };
   s.layout();
   s.stock();
   const other = setup();
@@ -260,6 +317,63 @@ test("do not overwrite masks or leave a partial card after a bridge failure", ()
   other.root.mask = new View("DifferentMask");
   other.toggle(false);
   assert.equal(other.root.mask.name, "DifferentMask");
+});
+
+test("when only the corner API is missing the material remains native glass", () => {
+  const s = setup("noCorners");
+  s.layout();
+  assert.equal(s.card().effect().name, "UIGlassEffect");
+  assert.equal(s.card().radius, 15);
+  s.prefs.height = 36;
+  s.change();
+  assert.equal(s.card().radius, 18);
+});
+
+test("missing, failed or nil glass construction gives a readable solid capsule", () => {
+  for (const reason of ["missing", "throws", "nil"]) {
+    const s = setup(reason);
+    s.layout();
+    assert.equal(s.card().name, "UIView");
+    assert.equal(s.card().color.a, 1);
+    assert.equal(s.card().radius, 15);
+    assert.equal(s.fields()[1].text(), "小林");
+    assert.match(s.logs.join(" "), /回退纯色/);
+    s.toggle(false); s.stock();
+  }
+});
+
+test("glass hides stock layers without changing text visibility or disturbing other animations", () => {
+  const s = setup();
+  const original = new Obj("UIColor");
+  s.root.color = original;
+  s.content.animations.set("slide", "native");
+  s.layout();
+  const pause = s.content.animations.get("com.wubarlynn.landscape-banner.stock");
+  assert.deepEqual([pause.path, pause.from, pause.to, pause.speed], ["opacity", 0, 0, 0]);
+  assert.equal(s.root.color.a, 0);
+  assert.equal(s.content.alpha(), 1);
+  assert.equal(s.root.animations.size, 0);
+  assert.equal(s.card().animations.size, 0);
+  const late = s.root.addSubview_(new View("Backdrop"));
+  s.layout();
+  assert.equal(late.animations.size, 1);
+  late.removeFromSuperview();
+  s.layout();
+  assert.equal(late.animations.size, 0);
+  s.toggle(false);
+  assert.deepEqual([...s.content.animations], [["slide", "native"]]);
+  assert.equal(s.root.color, original);
+});
+
+test("a system background change during presentation survives removal", () => {
+  const s = setup();
+  s.root.color = new Obj("UIColor");
+  s.layout(); s.card();
+  const update = new Obj("UIColor");
+  s.root.color = update;
+  s.toggle(false);
+  s.stock();
+  assert.equal(s.root.color, update);
 });
 
 test("published JinSB package has the current manifest, script and checksum", () => {

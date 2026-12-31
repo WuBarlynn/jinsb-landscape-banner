@@ -1,9 +1,9 @@
 {
   "id": "com.wubarlynn.landscape-banner",
   "name": "横屏小横幅",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "WuBarlynn",
-  "description": "横屏时把顶部通知收成带图标、标题和预览的单行圆角横幅。竖屏、锁屏、通知中心保留原样。iOS 27 测试版。",
+  "description": "横屏通知默认使用系统原生液态玻璃，保留图标、标题和单行预览。竖屏、锁屏、通知中心保留原样。iOS 27 测试版。",
   "section": "界面",
   "prefs": [
     {
@@ -21,7 +21,7 @@
     {
       "kind": "choice",
       "key": "appearance",
-      "title": "横幅底色",
+      "title": "横幅外观",
       "default": "跟随系统",
       "options": ["跟随系统", "深色", "浅色"]
     },

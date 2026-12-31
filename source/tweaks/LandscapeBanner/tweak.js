@@ -156,21 +156,80 @@
     v.setLineBreakMode_(4); // NSLineBreakByTruncatingTail
     return v;
   }
-  function makeRecord(root) {
+  function makeCard() {
+    try {
+      const Glass = cls("UIGlassEffect");
+      const EffectView = cls("UIVisualEffectView");
+      if (Glass && EffectView && Glass.respondsToSelector_("effectWithStyle:")) {
+        const effect = Glass.effectWithStyle_(0); // UIGlassEffectStyleRegular
+        if (effect) {
+          const card = EffectView.alloc().initWithEffect_(effect);
+          const content = card && card.contentView();
+          if (content && card.effect()) {
+            const capsule = get(cls("UICornerConfiguration"), "capsuleConfiguration");
+            const nativeCorners = !!capsule && card.respondsToSelector_("setCornerConfiguration:");
+            if (nativeCorners) card.setCornerConfiguration_(capsule);
+            else card.setClipsToBounds_(true);
+            card.setUserInteractionEnabled_(false);
+            return { card, content, glass: true, nativeCorners };
+          }
+        }
+      }
+    } catch (_) {
+      // An older bridge can expose a class but fail to construct the effect.
+    }
     const card = makeView("UIView");
-    const mask = makeView("UIView");
+    card.setClipsToBounds_(true);
+    return { card, content: card, glass: false };
+  }
+
+  // Glass needs an unobstructed backdrop. A mask on any ancestor of
+  // UIVisualEffectView is unsupported. Only suppress the stock layers'
+  // presentation, leaving their model values, layout and hit testing intact.
+  const muteKey = "com.wubarlynn.landscape-banner.stock";
+  function hasMask(view) {
+    for (let v = view; v; v = v.superview()) {
+      if (v.maskView() || v.layer().mask()) return true;
+    }
+    return false;
+  }
+  function suppressStock(r) {
+    const own = r.card.layer();
+    const stock = (r.root.layer().sublayers() || []).filter(layer => !same(layer, own));
+    for (const old of r.muted) {
+      if (!stock.some(layer => same(layer, old))) old.removeAnimationForKey_(muteKey);
+    }
+    r.muted = stock;
+    for (const layer of stock) {
+      if (layer.animationForKey_(muteKey)) continue;
+      // Freeze a constant value instead of running a repeating animation.
+      const pause = cls("CABasicAnimation").animationWithKeyPath_("opacity");
+      pause.setFromValue_(0);
+      pause.setToValue_(0);
+      pause.setDuration_(1);
+      pause.setSpeed_(0);
+      pause.setTimeOffset_(0.5);
+      layer.addAnimation_forKey_(pause, muteKey);
+    }
+    const current = r.root.backgroundColor();
+    if (current && !same(current, r.clear)) {
+      r.background = current;
+      r.root.setBackgroundColor_(r.clear);
+    }
+  }
+  function makeRecord(root) {
+    const { card, content, glass, nativeCorners } = makeCard();
     const image = makeView("UIImageView");
     const title = label(), body = label();
-    mask.setBackgroundColor_(cls("UIColor").blackColor());
     // The system short look remains the accessibility and gesture target.
     card.setAccessibilityElementsHidden_(true);
-    card.setClipsToBounds_(true);
     image.setContentMode_(1);
     image.setClipsToBounds_(true);
-    card.addSubview_(image);
-    card.addSubview_(title);
-    card.addSubview_(body);
-    return { root, card, mask, image, title, body, parents: [], rect: null, dead: false };
+    content.addSubview_(image);
+    content.addSubview_(title);
+    content.addSubview_(body);
+    return { root, card, glass, nativeCorners, image, title, body, muted: [], clear: cls("UIColor").clearColor(),
+      parents: [], rect: null, dead: false };
   }
   function geometry(bounds, titleWidth, bodyWidth, opts) {
     const height = Math.min(opts.height, Math.floor(bounds[3]));
@@ -197,22 +256,28 @@
     return Number(get(get(root, "traitCollection"), "userInterfaceStyle")) === 2;
   }
   function draw(r, line, identifier, bounds) {
-    const { root, card, mask, image, title, body } = r;
+    const { root, card, image, title, body } = r;
     const dark = darkAppearance(root);
     const h = Math.min(settings.height, Math.floor(bounds[3]));
     const fontSize = Math.min(15, Math.round(h * 0.46));
     const Color = cls("UIColor"), Font = cls("UIFont");
     const white = (w, alpha) => Color.colorWithWhite_alpha_(w, alpha);
-    const boxes = [card, mask];
     if (r.style !== settings || r.dark !== dark || r.h !== h) {
-      card.setBackgroundColor_(white(dark ? 0.13 : 0.98, 1));
-      const layer = card.layer();
-      layer.setBorderWidth_(0.5);
-      layer.setBorderColor_(white(dark ? 1 : 0, 0.19).CGColor());
-      for (const v of boxes) v.layer().setCornerRadius_(h / 2);
-      title.setTextColor_(white(dark ? 1 : 0.06, 1));
-      body.setTextColor_(white(dark ? 0.89 : 0.22, 1));
-      image.setTintColor_(white(dark ? 0.9 : 0.2, 1));
+      if (!r.nativeCorners) card.layer().setCornerRadius_(h / 2);
+      if (r.glass) {
+        const style = settings.appearance === "深色" ? 2 : settings.appearance === "浅色" ? 1 : 0;
+        card.setOverrideUserInterfaceStyle_(style);
+        title.setTextColor_(Color.labelColor());
+        body.setTextColor_(Color.secondaryLabelColor());
+        image.setTintColor_(Color.labelColor());
+      } else {
+        card.setBackgroundColor_(white(dark ? 0.13 : 0.98, 1));
+        card.layer().setBorderWidth_(0.5);
+        card.layer().setBorderColor_(white(dark ? 1 : 0, 0.19).CGColor());
+        title.setTextColor_(white(dark ? 1 : 0.06, 1));
+        body.setTextColor_(white(dark ? 0.89 : 0.22, 1));
+        image.setTintColor_(white(dark ? 0.9 : 0.2, 1));
+      }
       title.setFont_(Font.boldSystemFontOfSize_(fontSize));
       body.setFont_(Font.systemFontOfSize_(fontSize));
       r.style = settings;
@@ -232,7 +297,7 @@
     if (!g.rect.every(Number.isFinite) || !g.title.every(Number.isFinite)) throw Error("layout");
     const key = g.rect.concat(g.title).join(",");
     if (r.layout !== key) {
-      for (const v of boxes) v.setFrame_(g.rect);
+      card.setFrame_(g.rect);
       image.setFrame_(g.image);
       image.layer().setCornerRadius_(g.image[2] * 0.23);
       title.setFrame_(g.title);
@@ -241,11 +306,11 @@
     }
     if (!r.rect) {
       root.addSubview_(card);
-      root.setMaskView_(mask);
-      report("已绘制单行横幅");
     } else if (!same(root.subviews().slice(-1)[0], card)) {
       root.bringSubviewToFront_(card);
     }
+    suppressStock(r);
+    report(r.glass ? "已启用原生液态玻璃" : "原生液态玻璃不可用，已回退纯色");
     r.rect = g.rect;
   }
 
@@ -253,9 +318,13 @@
     if (!r || r.dead) return;
     r.dead = true;
     active.delete(r);
-    // Don't undo a mask installed by iOS or a different tweak after ours.
-    try { if (same(r.root.maskView(), r.mask)) r.root.setMaskView_(null); } catch (_) {}
     try { r.card.removeFromSuperview(); } catch (_) {}
+    for (const layer of r.muted) {
+      try { layer.removeAnimationForKey_(muteKey); } catch (_) {}
+    }
+    try {
+      if (r.background && same(r.root.backgroundColor(), r.clear)) r.root.setBackgroundColor_(r.background);
+    } catch (_) {}
   }
   function record(root) {
     for (const r of active) if (same(root, r.root)) return r;
@@ -285,8 +354,7 @@
           get(vc, "isExpanded") || get(root, "isExpanded")) return remove(r);
       const bounds = root.bounds();
       if (!(bounds[2] >= 140 && bounds[3] >= 24 && bounds[3] <= 190)) return remove(r);
-      const mask = root.maskView();
-      if (r ? !same(mask, r.mask) : (mask || root.layer().mask())) {
+      if (hasMask(root)) {
         report("系统已设置蒙版，保留原样");
         return remove(r);
       }
@@ -318,8 +386,7 @@
     }
   }
 
-  // Keep the system's animations and recognizers. Masking alone would still
-  // leave the large original touch rectangle over a game's controls.
+  // Keep the system's animations and recognizers while shrinking its hit area.
   function inside(view, orig, point) {
     const original = orig();
     if (!original || !enabled || !active.size) return original;
@@ -347,7 +414,7 @@
       try {
         const win = r.root.window();
         if (!win || !landscape(win) || !unlocked() || !visible(r.root) ||
-            !visible(win) || !same(r.root.maskView(), r.mask) ||
+            !visible(win) || !same(r.card.superview(), r.root) || r.root.maskView() ||
             !same(r.parent, r.root.superview())) return remove(r);
         watch(r);
       } catch (_) { remove(r); }
