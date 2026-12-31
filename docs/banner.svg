@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 660 134" width="990" height="201" role="img" aria-label="横屏小横幅示意图，一行带图标和背景的通知">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#223764"/><stop offset=".54" stop-color="#729cd0"/><stop offset="1" stop-color="#ffd8af"/>
+    </linearGradient>
+    <linearGradient id="sea" x2="0" y2="1">
+      <stop stop-color="#afbcca"/><stop offset="1" stop-color="#4d70a1"/>
+    </linearGradient>
+    <clipPath id="round"><rect width="660" height="134" rx="18"/></clipPath>
+  </defs>
+  <g clip-path="url(#round)">
+    <rect width="660" height="134" fill="url(#sky)"/>
+    <circle cx="494" cy="76" r="17" fill="#ffedcc"/>
+    <path fill="#637499" d="M0 89l64-26 91 30 59-11 64 11 40-3 46 8 76-7 60 7 160-32v56H0Z"/>
+    <path fill="#384f79" d="M0 62l42-7 55 24 23-4 43 19 58-6 64 15H0zm660-23-39 18-22-5-25 20-29 4-32 23h147Z"/>
+    <path fill="url(#sea)" d="M0 98h660v36H0Z"/>
+    <path stroke="#ffe9d1" opacity=".65" d="M479 100h34m-25 4h16m-24 5h29m-30 7h20m-5 5h16m-29 6h32"/>
+    <path fill="#172c53" d="M0 84l30 8 42 13 98 5 42 24H0zm660-13-58 19-36 8-26 11 66 2-13 10-40 13h107Z"/>
+    <g transform="translate(181 10)">
+      <rect width="298" height="30" rx="15" fill="#fafafa" stroke="#132e4a" stroke-opacity=".2" stroke-width=".5"/>
+      <rect x="6" y="4" width="22" height="22" rx="5" fill="#20ba72"/>
+      <path d="M17 9c4 0 7 2.5 7 5.5S21 20 17 20h-1.5L12 22l.5-3.2Q10 17.3 10 14.5C10 11.5 13 9 17 9Z" fill="#fff"/>
+      <g fill="#20ba72"><circle cx="15" cy="14.5" r="1"/><circle cx="19" cy="14.5" r="1"/></g>
+      <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif" font-size="14">
+        <text x="35" y="20" fill="#101010" font-weight="bold">小林</text>
+        <text x="70" y="20" fill="#383838">我到门口了，你这局结束了叫我。</text>
+      </g>
+    </g>
+  </g>
+</svg>
