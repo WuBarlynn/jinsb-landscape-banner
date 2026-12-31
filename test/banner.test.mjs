@@ -299,6 +299,65 @@ test("a reused short look loses its overlay when it joins the list", () => {
   assert.equal(s.timers.length, 0);
 });
 
+test("active timer removes stale overlay after state changes without layout", () => {
+  for (const change of [
+    s => { s.dest = null; },
+    s => { s.controller = new Obj("NCNotificationListViewController"); },
+    s => { s.expanded = true; },
+    s => { s.critical = true; },
+    s => { s.bundle = "com.apple.mobiletimer"; },
+    s => { s.parent.hidden = true; },
+    s => { s.parent.mask = new View("NativeMask"); },
+    s => { s.content.hidden = true; },
+  ]) {
+    const s = setup();
+    s.layout(); s.card();
+    change(s);
+    s.timers.shift()();
+    s.stock();
+    assert.equal(s.inside(s.root, [1, 60]), true);
+    assert.equal(s.inside(s.parent, [1, 60]), true);
+    assert.equal(s.timers.length, 0);
+  }
+});
+
+test("active card updates visible preview and reuse without a layout callback", () => {
+  const s = setup();
+  s.layout();
+  const card = s.card();
+  s.body.hidden = true;
+  s.timers.shift()();
+  assert.equal(s.fields()[2].text(), "");
+  s.body.hidden = false;
+  s.bundle = "test.mail";
+  s.title.value = "新标题";
+  s.body.value = "新消息";
+  s.timers.shift()();
+  assert.equal(s.card(), card);
+  assert.equal(s.fields()[0].image, "test.mail");
+  assert.equal(s.fields()[1].text(), "新标题");
+  assert.equal(s.fields()[2].text(), "新消息");
+  assert.equal(s.rawReads, 0);
+  assert.equal(s.timers.length, 1);
+  s.toggle(false); s.stock();
+  s.timers.shift()();
+  assert.equal(s.timers.length, 0);
+});
+
+test("a banner delegate cannot override a list or lock screen view ancestor", () => {
+  for (const name of ["NCNotificationListView", "CSCoverSheetView", "SBLockScreenView"]) {
+    const s = setup();
+    s.parent.name = name;
+    s.layout(); s.stock();
+  }
+});
+
+test("hidden ancestor prevents an initial compact banner", () => {
+  const s = setup();
+  s.parent.hidden = true;
+  s.layout(); s.stock();
+});
+
 test("do not overwrite masks or leave a partial card after a bridge failure", () => {
   const s = setup();
   s.root.mask = new View("NativeMask");

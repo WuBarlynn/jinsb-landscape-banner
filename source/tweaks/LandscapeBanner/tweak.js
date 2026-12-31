@@ -78,7 +78,8 @@
       if (is(get(c, "delegate"), DEST) || is(c, "SBNotificationPresentableViewController") ||
           /^(SB|BN|NC).*Banner/.test(name)) banner = true;
     }
-    if (banner) return vc;
+    // A stale controller delegate is not enough if the view has already
+    // moved into a list or lock-screen container. Check both hierarchies.
     for (let p = root.superview(), depth = 0; p && depth < 10; p = p.superview(), depth++) {
       const name = String(p.class());
       if (excluded.test(name)) return null;
@@ -92,6 +93,15 @@
   }
   function visible(view) {
     return !view.isHidden() && Number(view.alpha()) > 0.01;
+  }
+  // A view can still report a window when a parent is transparent or hidden.
+  // Do not show or retain a copy of text in that case.
+  function visibleInWindow(root, win) {
+    for (let v = root, depth = 0; v && depth < 32; v = v.superview(), depth++) {
+      if (!visible(v)) return false;
+      if (same(v, win)) return true;
+    }
+    return false;
   }
   // Inspect only text actually rendered in the content subtree. In particular,
   // never use notificationRequest.content, bulletin or accessibility descriptions.
@@ -347,7 +357,7 @@
         report("无法确认设备已解锁，保留原样");
         return remove(r);
       }
-      if (!visible(root) || !visible(window)) return remove(r);
+      if (!visibleInWindow(root, window)) return remove(r);
       const req = get(vc, "notificationRequest");
       const id = get(req, "sectionIdentifier");
       if (id === "com.apple.mobiletimer" || get(req, "isCritical") ||
@@ -409,14 +419,15 @@
   function watch(r) {
     after(0.35, () => {
       if (r.dead || !enabled) return;
-      // A layout updates content. This timer only checks whether the card is
-      // still applicable, without traversing labels during games.
+      // Layout is not guaranteed on reuse, preview redaction or a change of
+      // presentation. Revalidate an existing card (never scan all windows).
+      // refresh() checks both hierarchies, locks, masks, expansion and visible
+      // text, and draw() reuses the card and its unchanged geometry.
       try {
-        const win = r.root.window();
-        if (!win || !landscape(win) || !unlocked() || !visible(r.root) ||
-            !visible(win) || !same(r.card.superview(), r.root) || r.root.maskView() ||
+        if (!same(r.card.superview(), r.root) ||
             !same(r.parent, r.root.superview())) return remove(r);
-        watch(r);
+        refresh(r.root);
+        if (!r.dead && enabled) watch(r);
       } catch (_) { remove(r); }
     });
   }

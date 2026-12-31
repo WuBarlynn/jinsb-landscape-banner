@@ -6,12 +6,12 @@
   {
    "id": "com.wubarlynn.landscape-banner",
    "name": "横屏小横幅",
-   "version": "0.2.0",
+   "version": "0.2.1",
    "author": "WuBarlynn",
    "description": "横屏通知默认使用系统原生液态玻璃，保留图标、标题和单行预览。竖屏、锁屏、通知中心保留原样。iOS 27 测试版。",
    "section": "界面",
-   "file": "packages/com.wubarlynn.landscape-banner-0.2.0.json",
-   "sha256": "a83c33687ff328c521ecae586c80e5be11177ee2a5efc7ba3dd4b9a78df45589",
+   "file": "packages/com.wubarlynn.landscape-banner-0.2.1.json",
+   "sha256": "c776c09befb1c4d90b19002104dd5e3e32b523fb8c5e970021593e6460fa7819",
    "icon": "icon.png"
   }
  ]
