@@ -54,6 +54,7 @@ class View extends Obj {
   bringSubviewToFront_(v) { v.removeFromSuperview(); this.addSubview_(v); }
   isDescendantOfView_(v) { return this.parent === v || !!this.parent?.isDescendantOfView_(v); }
   isHidden() { return !!this.hidden; }
+  setHidden_(v) { this.hidden = v; }
   alpha() { return this.opacity ?? 1; }
   maskView() { return this.mask; }
   setMaskView_() { throw Error("must not mask glass ancestors"); }
@@ -98,7 +99,7 @@ function setup(glass = "available") {
   const body = content.addSubview_(new View("UITextView", "到门口了。\n你在哪？"));
   const prefs = { diagnostics: true };
   const state = { win, parent, root, content, title, body, prefs, timers, logs,
-    orientation: 3, locked: false, dest: new Obj("SBNotificationBannerDestination"), rawReads: 0 };
+    orientation: 3, locked: false, dest: new Obj("SBNotificationBannerDestination"), rawReads: 0, now: 10000, depth: 0, disabledActions: false };
   const request = new Obj("NCNotificationRequest", {
     sectionIdentifier: () => state.bundle || "test.chat",
     content: () => { state.rawReads++; throw Error("raw data"); },
@@ -131,6 +132,8 @@ function setup(glass = "available") {
       setFillMode_(v) { this.fill = v; },
       setRemovedOnCompletion_(v) { this.removed = v; }
     }) },
+    CATransaction: { begin() { state.depth++; }, setDisableActions_(v) { state.disabledActions=v; },
+      commit() { state.depth--; if (!state.depth) state.disabledActions=false; } },
     UIFont: { systemFontOfSize_: n => n, boldSystemFontOfSize_: n => n },
     UIImage: new Obj("Image", { systemImageNamed_: () => "bell",
       "_applicationIconImageForBundleIdentifier:format:scale:": id => id })
@@ -141,6 +144,7 @@ function setup(glass = "available") {
   if (glass === "nil") types.UIGlassEffect.effectWithStyle_ = () => null;
   runInNewContext(js, {
     cls: name => Object.hasOwn(types, name) ? types[name] : { alloc: () => new View(name) },
+    Date: {now: () => state.now},
     pref: key => prefs[key], log: line => logs.push(line),
     device: { scale: 3, system: "27.0" }, views: () => [root],
     after: (_, callback) => timers.push(callback),
@@ -590,6 +594,91 @@ test("pending retry is bounded, cancellable and never attaches on lock screen", 
   off.dest = new Obj("SBNotificationBannerDestination");
   off.timers.shift()(); off.stock();
   assert.equal(off.timers.length, 0);
+});
+
+test("switch between single and double line with twice the height and one line per field", () => {
+  const s = setup();
+  s.layout();
+  const card = s.card(), height = card.rect[3];
+  const [image, title, body] = s.fields();
+  assert.equal(title.rect[1], 0); assert.equal(body.rect[1], 0);
+  s.prefs.layoutMode = "双行"; s.change();
+  assert.equal(s.card(), card);
+  assert.equal(card.rect[3], height * 2);
+  assert.equal(title.rect[0], body.rect[0]);
+  assert.equal(title.rect[1], 0);
+  assert.equal(body.rect[1], height);
+  assert.equal(title.rect[3], height);
+  assert.equal(body.rect[3], height);
+  assert.equal(title.lines, 1); assert.equal(body.lines, 1);
+  assert.equal(image.rect[1], (height*2-image.rect[3])/2);
+  assert.equal(s.inside(s.root, [card.rect[0] + 30, height*2-1]), true);
+  assert.equal(s.inside(s.root, [card.rect[0] + 30, height*2]), false);
+  s.prefs.showBody = false; s.change();
+  assert.equal(body.value, ""); assert.equal(title.rect[3], 60);
+  s.prefs.showBody = true; s.prefs.layoutMode = "单行"; s.change();
+  assert.equal(card.rect[3], height);
+  assert.equal(title.rect[1], 0); assert.equal(body.rect[1], 0);
+  assert.equal(s.depth, 0);
+});
+
+test("body geometry changes without inherited implicit animations and leaves native transition intact", () => {
+  const s = setup();
+  s.layout();
+  const [image, title, body] = s.fields();
+  s.root.animations.set("native-position", "system");
+  body.animations.set("position", "unwanted");
+  title.animations.set("bounds", "unwanted");
+  let writes = 0;
+  const original = body.setFrame_.bind(body);
+  body.setFrame_ = f => { assert.ok(s.depth > 0 && s.disabledActions); writes++; original(f); };
+  s.title.value = "Much longer title for layout";
+  s.layout();
+  assert.equal(writes, 1);
+  assert.equal(body.animations.has("position"), false);
+  assert.equal(title.animations.has("bounds"), false);
+  assert.equal(s.root.animations.get("native-position"), "system");
+  assert.equal(s.depth, 0);
+});
+
+test("dismissal model alpha zero keeps stock suppressed until presentation fade completes", () => {
+  const s = setup();
+  s.layout(); const card = s.card();
+  s.win.opacity = 0;
+  s.win.presentation = new Obj("CALayer", {opacity: () => .7});
+  s.layout(); assert.equal(s.card(), card); assert.ok(s.content.animations.has(STOCK));
+  s.now += 100; s.timers.shift()();
+  assert.equal(s.card(), card); assert.ok(s.content.animations.has(STOCK));
+  s.win.presentation = new Obj("CALayer", {opacity: () => 0});
+  s.now += 100; s.timers.shift()(); s.stock();
+  assert.equal(s.timers.length, 0);
+});
+
+test("dismissal hold is bounded and blanks old content if native labels vanish; lock restores immediately", () => {
+  const s = setup();
+  s.layout(); const card = s.card();
+  s.title.value = s.body.value = "";
+  s.layout();
+  assert.equal(card.hidden, true);
+  assert.equal(s.fields()[1].value, "");
+  assert.ok(s.content.animations.has(STOCK));
+  assert.equal(s.inside(s.root, [240, 10]), false);
+  s.now += 800; s.timers.shift()(); s.stock();
+  const x = setup(); x.layout();
+  x.win.opacity = 0;
+  x.win.presentation = new Obj("CALayer", {opacity: () => .5});
+  x.layout(); x.card();
+  x.locked = true; x.layout(); x.stock();
+});
+
+test("a disappearing native mask preserves mute only during a presentation transition", () => {
+  const s = setup(); s.layout(); const card = s.card();
+  s.parent.presentation = new Obj("CALayer", {opacity: () => .5});
+  s.parent.mask = new View("ExitMask");
+  s.layout(); assert.equal(s.card(), card); assert.ok(s.content.animations.has(STOCK));
+  assert.equal(s.parent.mask.name,"ExitMask");
+  s.now += 800; s.timers.shift()(); s.stock();
+  assert.equal(s.parent.mask.name,"ExitMask");
 });
 
 test("published JinSB package has the current manifest, script and checksum", () => {

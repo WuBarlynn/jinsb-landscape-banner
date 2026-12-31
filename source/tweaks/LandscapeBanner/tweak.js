@@ -23,6 +23,7 @@
     return {
       height: number("height", 30, 24, 40),
       width: number("width", 400, 220, 600),
+      mode: pref("layoutMode") === "双行" ? "双行" : "单行",
       appearance: pref("appearance") || "跟随系统",
       body: pref("showBody") == null || !!pref("showBody"),
       debug: !!pref("diagnostics")
@@ -339,26 +340,44 @@
     content.addSubview_(image);
     content.addSubview_(title);
     content.addSubview_(body);
-    return { root, card, glass, nativeCorners, image, title, body, muted: [], shadows: [], preparingUntil: 0, clear: cls("UIColor").clearColor(),
+    return { root, card, glass, nativeCorners, image, title, body, muted: [], shadows: [], preparingUntil: 0, exitHoldUntil: 0, clear: cls("UIColor").clearColor(),
       parents: [], rect: null, dead: false };
   }
   function geometry(bounds, titleWidth, bodyWidth, opts) {
-    const height = Math.min(opts.height, Math.floor(bounds[3]));
-    const size = Math.min(24, height - 8);
-    const left = Math.ceil((height - size) / 2) + 8;
+    const two = opts.mode === "双行";
+    const height = Math.min(opts.height * (two ? 2 : 1), Math.floor(bounds[3]));
+    const size = Math.min(two ? 38 : 24, height - 8);
+    const left = Math.ceil((height - size) / 2) + (two ? 2 : 8);
     const start = left + size + 9, gap = 9, right = 20;
-    const total = start + titleWidth + (bodyWidth ? gap + bodyWidth : 0) + right;
+    const total = start + (two ? Math.max(titleWidth, bodyWidth) : titleWidth + (bodyWidth ? gap + bodyWidth : 0)) + right;
     const width = Math.min(opts.width, Math.floor(bounds[2]), Math.max(180, Math.ceil(total)));
-    const available = width - start - right;
+    const available = Math.max(0, width - start - right);
+    const rect = [bounds[0] + Math.floor((bounds[2] - width) / 2), bounds[1], width, height];
+    const image = [left, (height - size) / 2, size, size];
+    if (two) {
+      const top = Math.floor(height / 2);
+      return {rect, image, title: [start, 0, available, bodyWidth ? top : height],
+        body: [start, top, available, height - top]};
+    }
     const titleLimit = Math.max(Math.floor(available * 0.43), available - gap - Math.ceil(bodyWidth));
     const first = bodyWidth ? Math.min(Math.ceil(titleWidth), titleLimit) : available;
     const second = Math.max(0, available - first - gap);
-    return {
-      rect: [bounds[0] + Math.floor((bounds[2] - width) / 2), bounds[1], width, height],
-      image: [left, (height - size) / 2, size, size],
-      title: [start, 0, first, height],
-      body: [start + first + gap, 0, second, height]
-    };
+    return {rect, image, title: [start, 0, first, height], body: [start + first + gap, 0, second, height]};
+  }
+  // Limit the transaction to our own card/text layout, so an inherited native
+  // entrance/exit animation does not briefly tween the body label's position.
+  function withoutImplicitAnimations(fn) {
+    let transaction = null, began = false;
+    try {
+      transaction = cls("CATransaction");
+      if (transaction) {
+        transaction.begin();
+        began = true;
+        transaction.setDisableActions_(true);
+      }
+    } catch (_) {}
+    try { return fn(); }
+    finally { if (began) try { transaction.commit(); } catch (_) {} }
   }
 
   function darkAppearance(root) {
@@ -369,10 +388,12 @@
   function draw(r, line, identifier, bounds) {
     const { root, card, image, title, body } = r;
     const dark = darkAppearance(root);
-    const h = Math.min(settings.height, Math.floor(bounds[3]));
-    const fontSize = Math.min(15, Math.round(h * 0.46));
+    const two = settings.mode === "双行";
+    const h = Math.min(settings.height * (two ? 2 : 1), Math.floor(bounds[3]));
+    const fontSize = Math.min(15, Math.round(h / (two ? 2 : 1) * 0.46));
     const Color = cls("UIColor"), Font = cls("UIFont");
     const white = (w, alpha) => Color.colorWithWhite_alpha_(w, alpha);
+    withoutImplicitAnimations(() => {
     if (r.style !== settings || r.dark !== dark || r.h !== h) {
       if (!r.nativeCorners) card.layer().setCornerRadius_(h / 2);
       if (r.glass) {
@@ -406,13 +427,20 @@
     const size = v => Math.ceil(v.sizeThatFits_([4096, h])[0]);
     const g = geometry(bounds, size(title), line.body ? size(body) : 0, settings);
     if (!g.rect.every(Number.isFinite) || !g.title.every(Number.isFinite)) throw Error("layout");
-    const key = g.rect.concat(g.title).join(",");
+    const key = g.rect.concat(g.title, g.body, g.image).join(",");
     if (r.layout !== key) {
       card.setFrame_(g.rect);
+      get(card, "layoutIfNeeded");
       image.setFrame_(g.image);
       image.layer().setCornerRadius_(g.image[2] * 0.23);
       title.setFrame_(g.title);
       body.setFrame_(g.body);
+      // Clear only implicit geometry animations on the three owned children,
+      // never on the root/host or the native glass effect sublayers.
+      for (const child of [image, title, body]) {
+        const layer = child.layer();
+        for (const k of ["position", "bounds"]) layer.removeAnimationForKey_(k);
+      }
       r.layout = key;
     }
     if (!r.rect) {
@@ -420,9 +448,11 @@
     } else if (!same(root.subviews().slice(-1)[0], card)) {
       root.bringSubviewToFront_(card);
     }
+    if (r.blankWhileExiting) { card.setHidden_(false); r.blankWhileExiting = false; }
+    r.rect = g.rect;
+    });
     suppressStock(r);
     report(r.glass ? "已启用原生液态玻璃" : "原生液态玻璃不可用，已回退纯色");
-    r.rect = g.rect;
   }
 
   function remove(r) {
@@ -444,6 +474,47 @@
     for (const r of active) if (same(root, r.root)) return r;
     return null;
   }
+  // UIView.alpha is a model value. During native dismissal it can become
+  // zero before the presentation layer finishes fading; removing our mute at
+  // that moment would reveal the original large notification for a frame.
+  function presentationGone(root, win) {
+    for (let v = root, depth = 0; v && depth < 32; v = v.superview(), depth++) {
+      if (v.isHidden()) return true;
+      if (!(Number(v.alpha()) > 0.01)) {
+        const presentation = get(v.layer(), "presentationLayer");
+        const opacity = get(presentation, "opacity");
+        if (opacity != null && Number(opacity) <= 0.01) return true;
+      }
+      if (same(v, win)) break;
+    }
+    return false;
+  }
+  function presentationFading(root, win) {
+    for (let v = root, depth = 0; v && depth < 32; v = v.superview(), depth++) {
+      const model = Number(v.alpha());
+      const opacity = get(get(v.layer(), "presentationLayer"), "opacity");
+      if (opacity != null && Number(opacity) < model - 0.03) return true;
+      if (same(v, win)) break;
+    }
+    return false;
+  }
+  function holdExit(r, blank = false) {
+    if (!r.exitHoldUntil) r.exitHoldUntil = Date.now() + 750;
+    if (Date.now() >= r.exitHoldUntil) return false;
+    if (blank && !r.blankWhileExiting) {
+      // The native text may have been removed for redaction or reuse. Never
+      // continue to display a stale copy merely to avoid a dismissal flash.
+      withoutImplicitAnimations(() => {
+        r.title.setText_(""); r.body.setText_(""); r.image.setImage_(null);
+        r.card.setHidden_(true);
+      });
+      r.hasIcon = false;
+      r.blankWhileExiting = true;
+    }
+    suppressStock(r);
+    return true;
+  }
+
   // The first layout can arrive before the controller, rendered labels, or
   // a transient entrance mask is ready. In that case there is no active card
   // yet, so the regular watch() will not run. Do not wait for didAppear (which
@@ -498,14 +569,34 @@
       const visibility = windowVisibility(root, window);
       const preparing = visibility === "transparent";
       if (visibility === "hidden") return stop("视图隐藏", !r && allowPrepare);
-      if (preparing && !(r ? r.preparingUntil > Date.now() : allowPrepare)) return stop("透明过渡");
       const req = get(vc, "notificationRequest");
       const id = get(req, "sectionIdentifier");
       if (id === "com.apple.mobiletimer" || get(req, "isCritical") ||
           get(vc, "isExpanded") || get(root, "isExpanded")) return stop("原生特殊通知");
+      // A prepared, never-shown card may wait for the entrance alpha to rise.
+      // A previously visible card instead stays muted through the actual exit.
+      if (preparing && !(r ? r.preparingUntil > Date.now() : allowPrepare)) {
+        if (r && !r.preparingUntil && !presentationGone(root, window)) {
+          const line = readLine(root, r.card, true);
+          if (holdExit(r, !line)) {
+            reason = "退场透明过渡，保留旧层压制"; status = "holding"; return status;
+          }
+        }
+        return stop("透明过渡结束");
+      }
       const bounds = root.bounds();
-      if (!(bounds[2] >= 140 && bounds[3] >= 24 && bounds[3] <= 190)) return stop("尺寸未就绪", !r && allowPrepare);
+      if (!(bounds[2] >= 140 && bounds[3] >= 24 && bounds[3] <= 190)) {
+        if (r && bounds[3] <= 190 && presentationFading(root, window) && !presentationGone(root, window) && holdExit(r, true)) {
+          reason = "退场尺寸过渡"; status = "holding"; return status;
+        }
+        return stop("尺寸未就绪", !r && allowPrepare);
+      }
       if (hasMask(root)) {
+        // Do not remove the system mask; for an already displayed banner a
+        // brief exit mask must not bring the large card back mid-transition.
+        if (r && presentationFading(root, window) && !presentationGone(root, window) && holdExit(r, !readLine(root, r.card, preparing))) {
+          reason = "短暂退场蒙版"; status = "holding"; return status;
+        }
         report("系统已设置蒙版，保留原样");
         return stop("蒙版", !r && allowPrepare);
       }
@@ -513,6 +604,13 @@
       const line = readLine(root, r && r.card, preparing);
       lineAt = Date.now();
       if (!line) {
+        // Hidden/redacted content must revert immediately. If the visible
+        // container has just lost its labels during disposal, temporarily keep
+        // native stock muted, but hide the old copy, so neither flashes back.
+        const content = get(root, "notificationContentView") || get(root, "_notificationContentView");
+        if (r && content && visible(content) && !presentationGone(root, window) && holdExit(r, true)) {
+          reason = "退场内容移除"; status = "holding"; return status;
+        }
         report("未发现可见文字，保留原样");
         return stop("文本未就绪", !r && allowPrepare);
       }
@@ -525,6 +623,7 @@
       }
       makeAt = Date.now();
       if (!preparing) r.preparingUntil = 0;
+      r.exitHoldUntil = 0;
       const parent = root.superview();
       if (!same(parent, r.parent)) {
         r.parent = parent;
@@ -568,6 +667,7 @@
       for (const r of active) {
         if (!r.rect || !(same(view, r.root) || r.parents.some(p => same(view, p)))) continue;
         matched = true;
+        if (r.blankWhileExiting) continue;
         const p = same(view, r.root) ? point : r.root.convertPoint_fromView_(point, view);
         const [x, y, w, h] = r.rect;
         if (!p || !Number.isFinite(p[0]) || !Number.isFinite(p[1])) return original;
@@ -580,7 +680,7 @@
   // Only active banners need a fallback for rotation without another layout.
   // A one-shot timer stops retaining the UIView at most one tick after dismissal.
   function watch(r) {
-    after(0.35, () => {
+    after(r.exitHoldUntil ? 0.10 : 0.35, () => {
       if (r.dead || !enabled) return;
       // Layout is not guaranteed on reuse, preview redaction or a change of
       // presentation. Revalidate an existing card (never scan all windows).
