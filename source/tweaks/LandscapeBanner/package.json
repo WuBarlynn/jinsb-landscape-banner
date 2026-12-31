@@ -1,0 +1,45 @@
+{
+  "id": "com.wubarlynn.landscape-banner",
+  "name": "横屏小横幅",
+  "version": "0.1.0",
+  "author": "WuBarlynn",
+  "description": "横屏时把顶部通知收成带图标、标题和预览的单行圆角横幅。竖屏、锁屏、通知中心保留原样。iOS 27 测试版。",
+  "section": "界面",
+  "prefs": [
+    {
+      "kind": "slider",
+      "key": "height",
+      "title": "横幅高度（pt）",
+      "default": 30, "min": 24, "max": 40, "step": 2
+    },
+    {
+      "kind": "slider",
+      "key": "width",
+      "title": "最大宽度（pt）",
+      "default": 340, "min": 220, "max": 520, "step": 10
+    },
+    {
+      "kind": "choice",
+      "key": "appearance",
+      "title": "横幅底色",
+      "default": "跟随系统",
+      "options": ["跟随系统", "深色", "浅色"]
+    },
+    {
+      "kind": "switch",
+      "key": "showBody",
+      "title": "显示标题后的消息预览",
+      "default": true
+    },
+    {
+      "kind": "note",
+      "title": "仅横屏生效。长消息以省略号收尾。想更容易点到横幅，可以调高到 36 pt。"
+    },
+    {
+      "kind": "switch",
+      "key": "diagnostics",
+      "title": "记录适配信息（不含通知内容）",
+      "default": false
+    }
+  ]
+}

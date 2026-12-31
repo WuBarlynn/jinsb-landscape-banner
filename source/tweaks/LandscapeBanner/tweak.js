@@ -1,0 +1,398 @@
+// 横屏小横幅 · JinSB / SpringBoard. Only decorate an existing short-look banner.
+(() => {
+  "use strict";
+  const SHORT = "NCNotificationShortLookView";
+  const DEST = "SBNotificationBannerDestination";
+  const hosts = ["NCNotificationViewControllerView", "_NCNotificationViewControllerView",
+    "SBNotificationBannerView", "BNPresentableViewControllerView"];
+  const active = new Set();
+  const warned = new Set();
+  let enabled = true;
+  let updating = false;
+  let settings = options();
+
+  function options() {
+    function number(key, fallback, min, max) {
+      const v = pref(key);
+      return v == null || !Number.isFinite(Number(v)) ? fallback :
+        Math.min(max, Math.max(min, Math.round(Number(v))));
+    }
+    return {
+      height: number("height", 30, 24, 40),
+      width: number("width", 340, 220, 520),
+      appearance: pref("appearance") || "跟随系统",
+      body: pref("showBody") == null || !!pref("showBody"),
+      debug: !!pref("diagnostics")
+    };
+  }
+
+  function report(message) {
+    if (settings.debug && !warned.has(message)) {
+      warned.add(message);
+      log("[横屏小横幅] " + message);
+    }
+  }
+  function get(obj, selector) {
+    try { return obj && obj.respondsToSelector_(selector) ? obj.call(selector) : null; }
+    catch (_) { return null; }
+  }
+  const classes = new Map();
+  function is(obj, name) {
+    if (!obj) return false;
+    if (!classes.has(name)) classes.set(name, cls(name));
+    return !!classes.get(name) && !!obj.isKindOfClass_(name);
+  }
+  // JinSB may return different JS proxies for the same UIView.
+  function same(a, b) {
+    return a === b || !!(a && b && a.isEqual_(b));
+  }
+  function landscape(window) {
+    const app = cls("UIApplication").sharedApplication();
+    let o = Number(get(app, "activeInterfaceOrientation"));
+    if (!(o >= 1 && o <= 4)) {
+      const scene = get(window, "windowScene");
+      o = Number(get(get(scene, "effectiveGeometry"), "interfaceOrientation") ||
+        get(scene, "interfaceOrientation") || get(app, "_frontMostAppOrientation"));
+    }
+    return o === 3 || o === 4;
+  }
+  function unlocked() {
+    const manager = get(cls("SBLockScreenManager"), "sharedInstance");
+    const locked = get(manager, "isUILocked");
+    const showing = get(manager, "isLockScreenVisible");
+    const covered = get(manager, "isLockScreenActive");
+    return (locked != null || showing != null || covered != null) &&
+      !locked && !showing && !covered;
+  }
+
+  function bannerController(root) {
+    const vc = get(root, "_viewControllerForAncestor");
+    // Notification Center and the lock screen use the very same short-look class.
+    // Require a positive destination or presentation match, never guess from dimensions.
+    if (!vc) return null;
+    const excluded = /NotificationList|CoverSheet|LockScreen|LongLook/;
+    let banner = false;
+    for (let c = vc, depth = 0; c && depth < 5; c = get(c, "parentViewController"), depth++) {
+      const name = String(c.class());
+      if (excluded.test(name)) return null;
+      if (is(get(c, "delegate"), DEST) || is(c, "SBNotificationPresentableViewController") ||
+          /^(SB|BN|NC).*Banner/.test(name)) banner = true;
+    }
+    if (banner) return vc;
+    for (let p = root.superview(), depth = 0; p && depth < 10; p = p.superview(), depth++) {
+      const name = String(p.class());
+      if (excluded.test(name)) return null;
+      if (/^_?(SB|BN|NC).*Banner/.test(name)) banner = true;
+    }
+    return banner ? vc : null;
+  }
+
+  function clean(value) {
+    return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+  }
+  function visible(view) {
+    return !view.isHidden() && Number(view.alpha()) > 0.01;
+  }
+  // Inspect only text actually rendered in the content subtree. In particular,
+  // never use notificationRequest.content, bulletin or accessibility descriptions.
+  function readLine(root, overlay) {
+    let icon = null;
+    const lines = [];
+    let budget = 60;
+    function visit(v, depth) {
+      if (!v || depth > 8 || --budget < 0 || same(v, overlay) || !visible(v)) return;
+      const name = String(v.class());
+      if (/DateLabel|RelativeDate|Timestamp|Thumbnail|Accessory|Outgoing|ActionButton/.test(name)) return;
+      if (is(v, "UILabel") || is(v, "UITextView")) {
+        const bounds = v.bounds();
+        if (!(bounds[2] > 0 && bounds[3] > 0)) return;
+        const text = clean(v.text());
+        if (text && !lines.includes(text)) lines.push(text);
+        return;
+      }
+      if (!icon && (is(v, "NCNotificationSeamlessContentView") || is(v, "NCNotificationContentView"))) {
+        icon = get(v, "subordinateIcon") || get(v, "prominentIcon");
+      }
+      for (const child of v.subviews()) {
+        if (budget <= 0) break;
+        visit(child, depth + 1);
+      }
+    }
+    const content = get(root, "notificationContentView") || get(root, "_notificationContentView");
+    if (content && content.isDescendantOfView_(root)) {
+      // A hidden content container can contain labels with old, non-redacted text.
+      for (let p = content.superview(); p && !same(p, root); p = p.superview()) {
+        if (!visible(p)) return null;
+      }
+      visit(content, 0);
+    } else {
+      visit(root, 0);
+    }
+    if (!lines.length) return null;
+    return { title: lines[0], body: settings.body ? lines.slice(1, 4).join(" · ") : "", icon };
+  }
+
+  function appImage(identifier, nativeIcon) {
+    const Image = cls("UIImage");
+    if (is(nativeIcon, "UIImage")) return nativeIcon;
+    if (identifier && Image.respondsToSelector_("_applicationIconImageForBundleIdentifier:format:scale:")) {
+      try {
+        const img = Image.call("_applicationIconImageForBundleIdentifier:format:scale:",
+          identifier, 2, Number(device.scale) || 3);
+        if (img) return img;
+      } catch (_) {}
+    }
+    return Image.systemImageNamed_("bell.fill");
+  }
+
+  function makeView(name) {
+    const v = cls(name).alloc().initWithFrame_([0, 0, 0, 0]);
+    v.setUserInteractionEnabled_(false);
+    return v;
+  }
+  function label() {
+    const v = makeView("UILabel");
+    v.setNumberOfLines_(1);
+    v.setLineBreakMode_(4); // NSLineBreakByTruncatingTail
+    return v;
+  }
+  function makeRecord(root) {
+    const card = makeView("UIView");
+    const mask = makeView("UIView");
+    const image = makeView("UIImageView");
+    const title = label(), body = label();
+    mask.setBackgroundColor_(cls("UIColor").blackColor());
+    // The system short look remains the accessibility and gesture target.
+    card.setAccessibilityElementsHidden_(true);
+    card.setClipsToBounds_(true);
+    image.setContentMode_(1);
+    image.setClipsToBounds_(true);
+    card.addSubview_(image);
+    card.addSubview_(title);
+    card.addSubview_(body);
+    return { root, card, mask, image, title, body, parents: [], rect: null, dead: false };
+  }
+  function geometry(bounds, titleWidth, bodyWidth, opts) {
+    const height = Math.min(opts.height, Math.floor(bounds[3]));
+    const size = Math.min(24, height - 8);
+    const left = Math.ceil((height - size) / 2) + 2;
+    const start = left + size + 7, gap = 7, right = 12;
+    const total = start + titleWidth + (bodyWidth ? gap + bodyWidth : 0) + right;
+    const width = Math.min(opts.width, Math.floor(bounds[2]), Math.max(124, Math.ceil(total)));
+    const available = width - start - right;
+    const titleLimit = Math.max(Math.floor(available * 0.43), available - gap - Math.ceil(bodyWidth));
+    const first = bodyWidth ? Math.min(Math.ceil(titleWidth), titleLimit) : available;
+    const second = Math.max(0, available - first - gap);
+    return {
+      rect: [bounds[0] + Math.floor((bounds[2] - width) / 2), bounds[1], width, height],
+      image: [left, (height - size) / 2, size, size],
+      title: [start, 0, first, height],
+      body: [start + first + gap, 0, second, height]
+    };
+  }
+
+  function darkAppearance(root) {
+    if (settings.appearance === "深色") return true;
+    if (settings.appearance === "浅色") return false;
+    return Number(get(get(root, "traitCollection"), "userInterfaceStyle")) === 2;
+  }
+  function draw(r, line, identifier, bounds) {
+    const { root, card, mask, image, title, body } = r;
+    const dark = darkAppearance(root);
+    const h = Math.min(settings.height, Math.floor(bounds[3]));
+    const fontSize = Math.min(15, Math.round(h * 0.46));
+    const Color = cls("UIColor"), Font = cls("UIFont");
+    const white = (w, alpha) => Color.colorWithWhite_alpha_(w, alpha);
+    const boxes = [card, mask];
+    if (r.style !== settings || r.dark !== dark || r.h !== h) {
+      card.setBackgroundColor_(white(dark ? 0.13 : 0.98, 1));
+      const layer = card.layer();
+      layer.setBorderWidth_(0.5);
+      layer.setBorderColor_(white(dark ? 1 : 0, 0.19).CGColor());
+      for (const v of boxes) v.layer().setCornerRadius_(h / 2);
+      title.setTextColor_(white(dark ? 1 : 0.06, 1));
+      body.setTextColor_(white(dark ? 0.89 : 0.22, 1));
+      image.setTintColor_(white(dark ? 0.9 : 0.2, 1));
+      title.setFont_(Font.boldSystemFontOfSize_(fontSize));
+      body.setFont_(Font.systemFontOfSize_(fontSize));
+      r.style = settings;
+      r.dark = dark;
+      r.h = h;
+    }
+    if (!r.hasIcon || r.identifier !== identifier || !same(r.icon, line.icon)) {
+      image.setImage_(appImage(identifier, line.icon));
+      r.hasIcon = true;
+      r.identifier = identifier;
+      r.icon = line.icon;
+    }
+    if (line.title !== title.text()) title.setText_(line.title);
+    if (line.body !== body.text()) body.setText_(line.body);
+    const size = v => Math.ceil(v.sizeThatFits_([4096, h])[0]);
+    const g = geometry(bounds, size(title), line.body ? size(body) : 0, settings);
+    if (!g.rect.every(Number.isFinite) || !g.title.every(Number.isFinite)) throw Error("layout");
+    const key = g.rect.concat(g.title).join(",");
+    if (r.layout !== key) {
+      for (const v of boxes) v.setFrame_(g.rect);
+      image.setFrame_(g.image);
+      image.layer().setCornerRadius_(g.image[2] * 0.23);
+      title.setFrame_(g.title);
+      body.setFrame_(g.body);
+      r.layout = key;
+    }
+    if (!r.rect) {
+      root.addSubview_(card);
+      root.setMaskView_(mask);
+      report("已绘制单行横幅");
+    } else if (!same(root.subviews().slice(-1)[0], card)) {
+      root.bringSubviewToFront_(card);
+    }
+    r.rect = g.rect;
+  }
+
+  function remove(r) {
+    if (!r || r.dead) return;
+    r.dead = true;
+    active.delete(r);
+    // Don't undo a mask installed by iOS or a different tweak after ours.
+    try { if (same(r.root.maskView(), r.mask)) r.root.setMaskView_(null); } catch (_) {}
+    try { r.card.removeFromSuperview(); } catch (_) {}
+  }
+  function record(root) {
+    for (const r of active) if (same(root, r.root)) return r;
+    return null;
+  }
+  function refresh(root) {
+    if (updating) return;
+    updating = true;
+    let r;
+    try {
+      r = record(root);
+      const window = enabled && root.window();
+      if (!window || !landscape(window)) return remove(r);
+      const vc = bannerController(root);
+      if (!vc) {
+        report("未确认横幅宿主，保留原样");
+        return remove(r);
+      }
+      if (!unlocked()) {
+        report("无法确认设备已解锁，保留原样");
+        return remove(r);
+      }
+      if (!visible(root) || !visible(window)) return remove(r);
+      const req = get(vc, "notificationRequest");
+      const id = get(req, "sectionIdentifier");
+      if (id === "com.apple.mobiletimer" || get(req, "isCritical") ||
+          get(vc, "isExpanded") || get(root, "isExpanded")) return remove(r);
+      const bounds = root.bounds();
+      if (!(bounds[2] >= 140 && bounds[3] >= 24 && bounds[3] <= 190)) return remove(r);
+      const mask = root.maskView();
+      if (r ? !same(mask, r.mask) : (mask || root.layer().mask())) {
+        report("系统已设置蒙版，保留原样");
+        return remove(r);
+      }
+      const line = readLine(root, r && r.card);
+      if (!line) {
+        report("未发现可见文字，保留原样");
+        return remove(r);
+      }
+      if (!r) {
+        if (active.size >= 4) remove(active.values().next().value);
+        r = makeRecord(root);
+        active.add(r);
+        watch(r);
+      }
+      const parent = root.superview();
+      if (!same(parent, r.parent)) {
+        r.parent = parent;
+        r.parents = [];
+        for (let p = parent, depth = 0; p && depth < 6; p = p.superview(), depth++) {
+          if (hosts.some(name => is(p, name))) r.parents.push(p);
+        }
+      }
+      draw(r, line, id, bounds);
+    } catch (_) {
+      remove(r);
+      report("当前系统视图不兼容，已恢复原样");
+    } finally {
+      updating = false;
+    }
+  }
+
+  // Keep the system's animations and recognizers. Masking alone would still
+  // leave the large original touch rectangle over a game's controls.
+  function inside(view, orig, point) {
+    const original = orig();
+    if (!original || !enabled || !active.size) return original;
+    try {
+      let matched = false;
+      for (const r of active) {
+        if (!r.rect || !(same(view, r.root) || r.parents.some(p => same(view, p)))) continue;
+        matched = true;
+        const p = same(view, r.root) ? point : r.root.convertPoint_fromView_(point, view);
+        const [x, y, w, h] = r.rect;
+        if (!p || !Number.isFinite(p[0]) || !Number.isFinite(p[1])) return original;
+        if (p[0] >= x && p[0] < x + w && p[1] >= y && p[1] < y + h) return original;
+      }
+      return matched ? false : original;
+    } catch (_) { return original; }
+  }
+
+  // Only active banners need a fallback for rotation without another layout.
+  // A one-shot timer stops retaining the UIView at most one tick after dismissal.
+  function watch(r) {
+    after(0.35, () => {
+      if (r.dead || !enabled) return;
+      // A layout updates content. This timer only checks whether the card is
+      // still applicable, without traversing labels during games.
+      try {
+        const win = r.root.window();
+        if (!win || !landscape(win) || !unlocked() || !visible(r.root) ||
+            !visible(win) || !same(r.root.maskView(), r.mask) ||
+            !same(r.parent, r.root.superview())) return remove(r);
+        watch(r);
+      } catch (_) { remove(r); }
+    });
+  }
+  function onLayout(root, orig) {
+    orig();
+    if (!enabled || updating) return;
+    refresh(root);
+  }
+  function refreshActive() {
+    for (const r of Array.from(active)) refresh(r.root);
+  }
+  function install(name, selector, fn) {
+    try { return !!cls(name) && !!hook(name, selector, fn); } catch (_) { return false; }
+  }
+  if (!install(SHORT, "layoutSubviews", onLayout)) {
+    log("[横屏小横幅] 无法注册短通知布局，保留系统样式");
+    return;
+  }
+  install(SHORT, "didMoveToWindow", onLayout);
+  // The window may still be transparent during the very first layout.
+  install("NCNotificationShortLookViewController", "viewDidAppear:", (vc, orig) => {
+    orig();
+    const root = get(vc, "viewForPreview");
+    if (is(root, SHORT)) refresh(root);
+  });
+  const targets = [SHORT, ...hosts].filter(name => install(name, "pointInside:withEvent:", inside));
+  function info() {
+    report("iOS " + device.system + "，触摸适配 " + targets.join(", "));
+  }
+  onPrefs(() => {
+    settings = options();
+    warned.clear();
+    info();
+    refreshActive();
+  });
+  onSwitch(on => {
+    enabled = !!on;
+    if (!enabled) {
+      for (const r of Array.from(active)) remove(r);
+    } else {
+      settings = options();
+      for (const root of views(SHORT)) refresh(root);
+    }
+  });
+  info();
+})();
