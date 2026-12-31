@@ -160,6 +160,8 @@ function setup(glass = "available") {
   state.layout = () => state.call(root, "layoutSubviews");
   state.appear = () => state.call(vc, "viewDidAppear:");
   state.willAppear = () => state.call(vc, "viewWillAppear:");
+  state.willDisappear = () => state.call(vc, "viewWillDisappear:");
+  state.didDisappear = () => state.call(vc, "viewDidDisappear:");
   state.controllerLayout = () => state.call(vc,"viewDidLayoutSubviews");
   state.inside = (view, point, answer = true, event) => state.call(view, "pointInside:withEvent:", answer, point, event);
   state.card = () => {
@@ -598,7 +600,7 @@ test("pending retry is bounded, cancellable and never attaches on lock screen", 
   assert.equal(off.timers.length, 0);
 });
 
-test("switch between single and double line with twice the height and one line per field", () => {
+test("switch between single and compact double line with one line per field", () => {
   const s = setup();
   s.layout();
   const card = s.card(), height = card.rect[3];
@@ -606,18 +608,19 @@ test("switch between single and double line with twice the height and one line p
   assert.equal(title.rect[1], 0); assert.equal(body.rect[1], 0);
   s.prefs.layoutMode = "双行"; s.change();
   assert.equal(s.card(), card);
-  assert.equal(card.rect[3], height * 2);
+  assert.equal(card.rect[3], height + 12);
+  const row = (height + 12) / 2;
   assert.equal(title.rect[0], body.rect[0]);
   assert.equal(title.rect[1], 0);
-  assert.equal(body.rect[1], height);
-  assert.equal(title.rect[3], height);
-  assert.equal(body.rect[3], height);
+  assert.equal(body.rect[1], row);
+  assert.equal(title.rect[3], row);
+  assert.equal(body.rect[3], row);
   assert.equal(title.lines, 1); assert.equal(body.lines, 1);
-  assert.equal(image.rect[1], (height*2-image.rect[3])/2);
-  assert.equal(s.inside(s.root, [card.rect[0] + 30, height*2-1]), true);
-  assert.equal(s.inside(s.root, [card.rect[0] + 30, height*2]), false);
+  assert.equal(image.rect[1], (height+12-image.rect[3])/2);
+  assert.equal(s.inside(s.root, [card.rect[0] + 30, height+12-1]), true);
+  assert.equal(s.inside(s.root, [card.rect[0] + 30, height+12]), false);
   s.prefs.showBody = false; s.change();
-  assert.equal(body.value, ""); assert.equal(title.rect[3], 60);
+  assert.equal(body.value, ""); assert.equal(title.rect[3], 42);
   s.prefs.showBody = true; s.prefs.layoutMode = "单行"; s.change();
   assert.equal(card.rect[3], height);
   assert.equal(title.rect[1], 0); assert.equal(body.rect[1], 0);
@@ -740,6 +743,45 @@ test("detached and unconfirmed host never suppress explicit list, lock or expand
     const s = setup(); s.layout();
     s.dest=null; s.win=null; change(s); s.layout(); s.stock();
   }
+});
+
+test("slow interactive dismissal holds across the former 750ms deadline and does not reprepare a retired view", () => {
+  const s = setup(); s.layout(); const card = s.card();
+  // willDisappear may precede the first transparency update.
+  s.willDisappear();
+  s.win.opacity=0;
+  s.win.presentation=new Obj("CALayer", {opacity:()=>0.6});
+  s.layout();
+  s.now+=900; s.timers.shift()(); // previous implementation would restore the large banner here
+  assert.ok(s.content.animations.has(STOCK)); assert.equal(s.card(),card);
+  s.now+=1500; s.layout(); assert.ok(s.content.animations.has(STOCK));
+  // Model and presentation can both be transparent during a snapshot-driven
+  // interactive swipe. Wait for the actual disappearance callback.
+  s.win.presentation=new Obj("CALayer", {opacity:()=>0});
+  s.layout(); assert.ok(s.content.animations.has(STOCK)); assert.equal(card.hidden,true);
+  s.didDisappear(); s.stock();
+  s.layout(); s.stock(); // avoid immediately pre-staging the old departing view again
+  s.win.opacity=1; s.win.presentation=null;
+  s.willAppear(); s.card(); // a real new appearance is allowed
+  s.toggle(false); s.stock();
+});
+
+test("active pan renews the attached fade hold past fail-safe; lock still restores immediately", () => {
+  const s=setup(); s.layout();
+  let gestureState=2;
+  s.root.gestureRecognizers=()=>[new Obj("UIPanGestureRecognizer", {state:()=>gestureState})];
+  s.win.opacity=0; s.win.presentation=new Obj("CALayer", {opacity:()=>.45});
+  s.willDisappear();
+  s.now+=7900; s.layout(); assert.ok(s.content.animations.has(STOCK));
+  s.now+=1000; s.layout(); assert.ok(s.content.animations.has(STOCK));
+  gestureState=3; s.locked=true; s.layout(); s.stock();
+});
+
+test("compact double line follows custom base height and never exceeds host bounds", () => {
+  const s=setup(); s.prefs.layoutMode="双行"; s.prefs.height=24; s.change(); s.layout();
+  assert.equal(s.card().rect[3],36);
+  s.prefs.height=40; s.change(); assert.equal(s.card().rect[3],52);
+  s.root.rect[3]=44; s.layout(); assert.equal(s.card().rect[3],44);
 });
 
 test("published JinSB package has the current manifest, script and checksum", () => {

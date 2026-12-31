@@ -1,7 +1,7 @@
 {
   "id": "com.wubarlynn.landscape-banner",
   "name": "横屏小横幅",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "author": "WuBarlynn",
   "description": "横屏通知默认使用系统原生液态玻璃，保留图标、标题和单行预览。竖屏、锁屏、通知中心保留原样。iOS 27 测试版。",
   "section": "界面",
@@ -16,7 +16,7 @@
     {
       "kind": "slider",
       "key": "height",
-      "title": "基础高度（pt，双行×2）",
+      "title": "基础高度（pt，双行+12）",
       "default": 30, "min": 24, "max": 40, "step": 2
     },
     {

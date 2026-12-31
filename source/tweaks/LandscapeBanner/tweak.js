@@ -7,6 +7,7 @@
     "SBNotificationBannerView", "BNPresentableViewControllerView"];
   const active = new Set();
   const pending = new Set();
+  const retired = new Set();
   let traceCount = 0;
   const traceEpoch = Date.now();
   const warned = new Set();
@@ -344,13 +345,13 @@
     content.addSubview_(image);
     content.addSubview_(title);
     content.addSubview_(body);
-    return { root, card, glass, nativeCorners, image, title, body, muted: [], shadows: [], preparingUntil: 0, exitHoldUntil: 0, transitionUntil: 0, burst: false, clear: cls("UIColor").clearColor(),
+    return { root, card, glass, nativeCorners, image, title, body, muted: [], shadows: [], preparingUntil: 0, exitHoldUntil: 0, longExit: false, interactiveExit: false, disappearing: false, didDisappear: false, transitionUntil: 0, burst: false, clear: cls("UIColor").clearColor(),
       parents: [], rect: null, dead: false };
   }
   function geometry(bounds, titleWidth, bodyWidth, opts) {
     const two = opts.mode === "双行";
-    const height = Math.min(opts.height * (two ? 2 : 1), Math.floor(bounds[3]));
-    const size = Math.min(two ? 38 : 24, height - 8);
+    const height = Math.min(opts.height + (two ? 12 : 0), Math.floor(bounds[3]));
+    const size = Math.min(two ? 30 : 24, height - 8);
     const left = Math.ceil((height - size) / 2) + (two ? 2 : 8);
     const start = left + size + 9, gap = 9, right = 20;
     const total = start + (two ? Math.max(titleWidth, bodyWidth) : titleWidth + (bodyWidth ? gap + bodyWidth : 0)) + right;
@@ -393,8 +394,9 @@
     const { root, card, image, title, body } = r;
     const dark = darkAppearance(root);
     const two = settings.mode === "双行";
-    const h = Math.min(settings.height * (two ? 2 : 1), Math.floor(bounds[3]));
-    const fontSize = Math.min(15, Math.round(h / (two ? 2 : 1) * 0.46));
+    const h = Math.min(settings.height + (two ? 12 : 0), Math.floor(bounds[3]));
+    const fontSize = two ? Math.min(15, Math.round(settings.height * 0.46), Math.max(9, Math.floor(h / 2) - 3)) :
+      Math.min(15, Math.round(h * 0.46));
     const Color = cls("UIColor"), Font = cls("UIFont");
     const white = (w, alpha) => Color.colorWithWhite_alpha_(w, alpha);
     withoutImplicitAnimations(() => {
@@ -511,9 +513,35 @@
       if (hosts.some(name => is(p, name))) r.parents.push(p);
     }
   }
-  function holdExit(r, blank = false) {
-    if (!r.exitHoldUntil) r.exitHoldUntil = Date.now() + 750;
-    if (Date.now() >= r.exitHoldUntil) return false;
+  function activePan(r) {
+    // Read only the state of already-installed recognizers on this known
+    // banner and its known parents. No new recognizer or global hook.
+    try {
+      for (const v of [r.root, ...r.parents]) {
+        const recognizers = get(v, "gestureRecognizers");
+        if (!Array.isArray(recognizers)) continue;
+        for (const g of recognizers.slice(0, 12)) {
+          if (is(g, "UIPanGestureRecognizer")) {
+            const state = Number(get(g, "state"));
+            if (state === 1 || state === 2) return true;
+          }
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+  function holdExit(r, blank = false, long = false, moving = false) {
+    const now = Date.now();
+    // An attached, confirmed swipe may last seconds; the 750ms limit is only
+    // for unknown/detached contexts. Prefer lifecycle/presentation completion.
+    // Eight seconds is a fail-safe for stuck views, not a gesture duration;
+    // an actually active native pan extends it until the gesture finishes.
+    if (!r.exitHoldUntil || r.longExit !== long) {
+      r.longExit = long;
+      r.exitHoldUntil = now + (long ? 8000 : 750);
+    }
+    if (long && moving) r.exitHoldUntil = Math.max(r.exitHoldUntil, now + 1500);
+    if (now >= r.exitHoldUntil) return false;
     if (blank && !r.blankWhileExiting) {
       // The native text may have been removed for redaction or reuse. Never
       // continue to display a stale copy merely to avoid a dismissal flash.
@@ -529,6 +557,16 @@
     return true;
   }
 
+  function forgetRetired(root) {
+    for (const item of retired) if (same(item.root, root)) retired.delete(item);
+  }
+  function markRetired(root) {
+    forgetRetired(root);
+    if (retired.size >= 6) retired.delete(retired.values().next().value);
+    const item = {root};
+    retired.add(item);
+    after(2.5, () => retired.delete(item));
+  }
   // The first layout can arrive before the controller, rendered labels, or
   // a transient entrance mask is ready. In that case there is no active card
   // yet, so the regular watch() will not run. Do not wait for didAppear (which
@@ -558,7 +596,10 @@
     function stop(why, retry = false) {
       reason = why;
       status = retry ? "waiting" : "ignored";
-      if (r) remove(r);
+      if (r) {
+        if ((r.interactiveExit || r.disappearing) && /透明过渡结束|尚未附着窗口|视图隐藏/.test(why)) markRetired(root);
+        remove(r);
+      }
       if (retry && allowPrepare && !fromRetry) schedulePending(root);
       else if (!retry) cancelPending(root);
       return status;
@@ -598,14 +639,25 @@
       }
       const visibility = windowVisibility(root, window);
       const preparing = visibility === "transparent";
+      if (!r && preparing && source !== "viewWillAppear:" && [...retired].some(item => same(item.root, root)))
+        return stop("已退场透明视图，不再预排版");
+      if (!preparing || source === "viewWillAppear:") forgetRetired(root);
       if (visibility === "hidden") return stop("视图隐藏", !r && allowPrepare);
       // A prepared, never-shown card may wait for the entrance alpha to rise.
       // A previously visible card instead stays muted through the actual exit.
       if (preparing && !(r ? r.preparingUntil > Date.now() : allowPrepare)) {
-        if (r && !r.preparingUntil && !presentationGone(root, window)) {
-          const line = readLine(root, r.card, true);
-          if (holdExit(r, !line)) {
-            reason = "退场透明过渡，保留旧层压制"; status = "holding"; return status;
+        if (r && !r.preparingUntil) {
+          const moving = activePan(r);
+          if (moving || r.disappearing || r.transitionUntil > Date.now()) r.interactiveExit = true;
+          const gone = presentationGone(root, window);
+          // A model/presentation alpha of zero can occur mid-swipe while the
+          // system is still dragging a snapshot. Until disappearance finishes,
+          // never show the original full-size view again solely due to a timer.
+          if (!gone || (r.interactiveExit && !r.didDisappear)) {
+            const line = gone ? null : readLine(root, r.card, true);
+            if (holdExit(r, !line, true, moving)) {
+              reason = "退场透明过渡，等待实际结束"; status = "holding"; return status;
+            }
           }
         }
         return stop("透明过渡结束");
@@ -649,7 +701,16 @@
       }
       makeAt = Date.now();
       if (!preparing) r.preparingUntil = 0;
+      const resumed = !!r.exitHoldUntil;
       r.exitHoldUntil = 0;
+      r.longExit = false;
+      // A will-disappear callback can arrive while the model alpha is still
+      // fully visible. Do not wipe that marker until an actual reappearance.
+      if (source === "viewWillAppear:" || (resumed && !r.disappearing && !activePan(r))) {
+        r.interactiveExit = false;
+        r.disappearing = false;
+        r.didDisappear = false;
+      }
       r.lastVC = vc;
       updateParents(r);
       draw(r, line, id, bounds);
@@ -774,7 +835,12 @@
       const root = get(vc, "viewForPreview") || get(vc, "viewIfLoaded");
       const r = root && record(root);
       orig();
-      if (r && !r.dead) { guardTransition(r); refresh(root, false, selector); }
+      if (r && !r.dead) {
+        if (selector === "viewWillDisappear:") { r.disappearing = true; r.didDisappear = false; }
+        else r.didDisappear = true;
+        guardTransition(r);
+        refresh(root, false, selector);
+      }
     });
   }
   const targets = [SHORT, ...hosts].filter(name => install(name, "pointInside:withEvent:", inside));
@@ -792,6 +858,7 @@
     enabled = !!on;
     if (!enabled) {
       pending.clear();
+      retired.clear();
       for (const r of Array.from(active)) remove(r);
     } else {
       settings = options();
