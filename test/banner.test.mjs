@@ -541,6 +541,57 @@ test("short notification has extra horizontal space; width remains capped by pre
   s.root.rect[2]=160; s.layout(); assert.equal(s.card().rect[2],160);
 });
 
+test("a transient first layout retries before didAppear when the window, host, mask or text becomes ready", () => {
+  for (const scenario of [
+    { block: s => { const win = s.win; s.win = null; return () => s.win = win; } },
+    { block: s => { const dest = s.dest; s.dest = null; return () => s.dest = dest; } },
+    { block: s => { s.parent.mask = new View("TransientEntranceMask"); return () => s.parent.mask = null; } },
+    { block: s => { s.title.value = s.body.value = ""; return () => s.title.value = "Ready"; } },
+    { block: s => { s.win.hidden = true; return () => s.win.hidden = false; } }
+  ]) {
+    const s = setup();
+    const unblock = scenario.block(s);
+    s.layout(); s.stock();
+    assert.equal(s.timers.length, 1);
+    s.layout(); // multiple callbacks must not duplicate the pending retry
+    assert.equal(s.timers.length, 1);
+    unblock();
+    s.timers.shift()(); // no additional layout / willAppear / didAppear callback
+    s.card();
+    assert.match(s.logs.join("\n"), /时序 重试1.*已显示/);
+    assert.equal(s.rawReads, 0);
+    assert.equal(s.timers.length, 1); // only the active-banner timer survives
+    s.toggle(false); s.stock();
+    s.timers.shift()();
+    assert.equal(s.timers.length, 0);
+  }
+});
+
+test("pending retry is bounded, cancellable and never attaches on lock screen", () => {
+  const s = setup();
+  s.dest = null;
+  s.layout();
+  let executions = 0;
+  while (s.timers.length) {
+    assert.ok(++executions <= 13);
+    s.timers.shift()();
+  }
+  s.stock();
+  const locked = setup();
+  locked.parent.mask = new View("TransientEntranceMask");
+  locked.layout();
+  locked.parent.mask = null;
+  locked.locked = true;
+  locked.timers.shift()();
+  locked.stock();
+  assert.equal(locked.timers.length, 0);
+  const off = setup();
+  off.dest = null; off.layout(); off.toggle(false);
+  off.dest = new Obj("SBNotificationBannerDestination");
+  off.timers.shift()(); off.stock();
+  assert.equal(off.timers.length, 0);
+});
+
 test("published JinSB package has the current manifest, script and checksum", () => {
   const index = JSON.parse(read("repo.json"));
   const [p] = index.packages;

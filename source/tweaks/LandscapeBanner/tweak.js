@@ -6,6 +6,9 @@
   const hosts = ["NCNotificationViewControllerView", "_NCNotificationViewControllerView",
     "SBNotificationBannerView", "BNPresentableViewControllerView"];
   const active = new Set();
+  const pending = new Set();
+  let traceCount = 0;
+  const traceEpoch = Date.now();
   const warned = new Set();
   let enabled = true;
   let updating = false;
@@ -46,7 +49,7 @@
   }
   // JinSB may return different JS proxies for the same UIView.
   function same(a, b) {
-    return a === b || !!(a && b && a.isEqual_(b));
+    try { return a === b || !!(a && b && a.isEqual_(b)); } catch (_) { return false; }
   }
   function landscape(window) {
     const app = cls("UIApplication").sharedApplication();
@@ -441,40 +444,77 @@
     for (const r of active) if (same(root, r.root)) return r;
     return null;
   }
-  function refresh(root, allowPrepare = false) {
-    if (updating) return;
+  // The first layout can arrive before the controller, rendered labels, or
+  // a transient entrance mask is ready. In that case there is no active card
+  // yet, so the regular watch() will not run. Do not wait for didAppear (which
+  // can arrive seconds later). Retry only this candidate, never scan windows.
+  function cancelPending(root) {
+    for (const p of pending) if (same(p.root, root)) pending.delete(p);
+  }
+  function schedulePending(root) {
+    if (!enabled || pending.size >= 4 || [...pending].some(p => same(p.root, root))) return;
+    const p = {root, attempts: 0, started: Date.now()};
+    pending.add(p);
+    function retry() {
+      if (!enabled || !pending.has(p)) return;
+      if (++p.attempts > 12 || Date.now() - p.started > 2300) { pending.delete(p); return; }
+      const status = refresh(root, true, "重试" + p.attempts, true);
+      if (status === "waiting" && pending.has(p)) after(0.12, retry);
+      else pending.delete(p);
+    }
+    after(0.12, retry);
+  }
+  function refresh(root, allowPrepare = false, source = "其他", fromRetry = false) {
+    if (updating) return "busy";
     updating = true;
-    let r;
+    let r, status = "ignored", reason = "未处理", horizontal = false, first = false;
+    let gateAt = 0, lineAt = 0, makeAt = 0;
+    const started = Date.now();
+    function stop(why, retry = false) {
+      reason = why;
+      status = retry ? "waiting" : "ignored";
+      if (r) remove(r);
+      if (retry && allowPrepare && !fromRetry) schedulePending(root);
+      else if (!retry) cancelPending(root);
+      return status;
+    }
     try {
       r = record(root);
-      const window = enabled && root.window();
-      if (!window || !landscape(window)) return remove(r);
+      first = !r;
+      if (!enabled) return stop("关闭");
+      const window = root.window();
+      horizontal = landscape(window);
+      if (!horizontal) return stop("非横屏");
+      if (!window) return stop("尚未附着窗口", !r && allowPrepare);
       const vc = bannerController(root);
       if (!vc) {
         report("未确认横幅宿主，保留原样");
-        return remove(r);
+        return stop("宿主未就绪", !r && allowPrepare);
       }
       if (!unlocked()) {
         report("无法确认设备已解锁，保留原样");
-        return remove(r);
+        return stop("锁屏状态");
       }
       const visibility = windowVisibility(root, window);
       const preparing = visibility === "transparent";
-      if (visibility === "hidden" || (preparing && !(r ? r.preparingUntil > Date.now() : allowPrepare))) return remove(r);
+      if (visibility === "hidden") return stop("视图隐藏", !r && allowPrepare);
+      if (preparing && !(r ? r.preparingUntil > Date.now() : allowPrepare)) return stop("透明过渡");
       const req = get(vc, "notificationRequest");
       const id = get(req, "sectionIdentifier");
       if (id === "com.apple.mobiletimer" || get(req, "isCritical") ||
-          get(vc, "isExpanded") || get(root, "isExpanded")) return remove(r);
+          get(vc, "isExpanded") || get(root, "isExpanded")) return stop("原生特殊通知");
       const bounds = root.bounds();
-      if (!(bounds[2] >= 140 && bounds[3] >= 24 && bounds[3] <= 190)) return remove(r);
+      if (!(bounds[2] >= 140 && bounds[3] >= 24 && bounds[3] <= 190)) return stop("尺寸未就绪", !r && allowPrepare);
       if (hasMask(root)) {
         report("系统已设置蒙版，保留原样");
-        return remove(r);
+        return stop("蒙版", !r && allowPrepare);
       }
+      gateAt = Date.now();
       const line = readLine(root, r && r.card, preparing);
+      lineAt = Date.now();
       if (!line) {
         report("未发现可见文字，保留原样");
-        return remove(r);
+        return stop("文本未就绪", !r && allowPrepare);
       }
       if (!r) {
         if (active.size >= 4) remove(active.values().next().value);
@@ -483,6 +523,7 @@
         active.add(r);
         watch(r);
       }
+      makeAt = Date.now();
       if (!preparing) r.preparingUntil = 0;
       const parent = root.superview();
       if (!same(parent, r.parent)) {
@@ -493,11 +534,28 @@
         }
       }
       draw(r, line, id, bounds);
+      cancelPending(root);
+      status = "ready";
+      reason = preparing ? "预排版" : "已显示";
+      return status;
     } catch (_) {
+      status = "ignored";
+      reason = "桥接异常，恢复原样";
       remove(r);
+      cancelPending(root);
       report("当前系统视图不兼容，已恢复原样");
+      return status;
     } finally {
       updating = false;
+      const total = Date.now() - started;
+      // Debug only, bounded, no names or message contents; record actual bridge
+      // time rather than speculating whether rendering or gating caused delay.
+      if (settings.debug && horizontal && traceCount < 80 && (first || total > 150)) {
+        traceCount++;
+        const phases = gateAt ? " 判定=" + (gateAt-started) + "ms 读可见内容=" + ((lineAt || gateAt)-gateAt) +
+          "ms 创建=" + ((makeAt || lineAt)-lineAt) + "ms 排版=" + (makeAt ? Date.now()-makeAt : 0) + "ms" : "";
+        log("[横屏小横幅] 时序 " + source + " → " + reason + " 总=" + total + "ms" + phases + " t=" + (started-traceEpoch) + "ms");
+      }
     }
   }
 
@@ -531,15 +589,15 @@
       try {
         if (!same(r.card.superview(), r.root) ||
             !same(r.parent, r.root.superview())) return remove(r);
-        refresh(r.root);
+        refresh(r.root, false, "存续检查");
         if (!r.dead && enabled) watch(r);
       } catch (_) { remove(r); }
     });
   }
-  function onLayout(root, orig) {
+  function onLayout(root, orig, source) {
     orig();
     if (!enabled || updating) return;
-    refresh(root, true);
+    refresh(root, true, source);
   }
   function refreshActive() {
     for (const r of Array.from(active)) refresh(r.root);
@@ -547,20 +605,20 @@
   function install(name, selector, fn) {
     try { return !!cls(name) && !!hook(name, selector, fn); } catch (_) { return false; }
   }
-  if (!install(SHORT, "layoutSubviews", onLayout)) {
+  if (!install(SHORT, "layoutSubviews", (root, orig) => onLayout(root, orig, "短横幅布局"))) {
     log("[横屏小横幅] 无法注册短通知布局，保留系统样式");
     return;
   }
-  install(SHORT, "didMoveToWindow", onLayout);
+  install(SHORT, "didMoveToWindow", (root, orig) => onLayout(root, orig, "附着窗口"));
   // Prepare immediately after the will-appear / layout callback, even before
   // the ancestor's alpha rises. The did-appear hook is the final fallback.
-  function controllerLayout(vc, orig) {
+  function controllerLayout(vc, orig, source) {
     orig();
     const root = get(vc, "viewForPreview") || get(vc, "viewIfLoaded");
-    if (is(root, SHORT)) refresh(root, true);
+    if (is(root, SHORT)) refresh(root, true, source);
   }
   for (const selector of ["viewWillAppear:", "viewDidLayoutSubviews", "viewDidAppear:"])
-    install("NCNotificationShortLookViewController", selector, controllerLayout);
+    install("NCNotificationShortLookViewController", selector, (vc, orig) => controllerLayout(vc, orig, selector));
   const targets = [SHORT, ...hosts].filter(name => install(name, "pointInside:withEvent:", inside));
   function info() {
     report("iOS " + device.system + "，触摸适配 " + targets.join(", "));
@@ -568,12 +626,14 @@
   onPrefs(() => {
     settings = options();
     warned.clear();
+    traceCount = 0;
     info();
     refreshActive();
   });
   onSwitch(on => {
     enabled = !!on;
     if (!enabled) {
+      pending.clear();
       for (const r of Array.from(active)) remove(r);
     } else {
       settings = options();
