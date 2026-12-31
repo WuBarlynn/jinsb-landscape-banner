@@ -161,7 +161,7 @@ function setup(glass = "available") {
   state.appear = () => state.call(vc, "viewDidAppear:");
   state.willAppear = () => state.call(vc, "viewWillAppear:");
   state.controllerLayout = () => state.call(vc,"viewDidLayoutSubviews");
-  state.inside = (view, point, answer = true) => state.call(view, "pointInside:withEvent:", answer, point);
+  state.inside = (view, point, answer = true, event) => state.call(view, "pointInside:withEvent:", answer, point, event);
   state.card = () => {
     assert.equal(root.mask, null);
     assert.ok(root.children.length > 1, logs.join("\n"));
@@ -295,21 +295,24 @@ test("hidden content stays hidden, no raw request reads, no text logs", () => {
   assert.doesNotMatch(s.logs.join(" "), /小林|门口|test\.chat/);
 });
 
-test("dismissal or lock removes changes and stops the one-shot timer", () => {
-  for (const props of [{ win: null }, { locked: true }]) {
-    const s = setup();
-    s.layout(); s.card();
-    Object.assign(s, props);
-    s.timers.shift()();
-    s.stock();
-    assert.equal(s.timers.length, 0);
-  }
+test("detached dismissal restores after bounded grace while lock restores immediately", () => {
+  const s = setup();
+  s.layout(); const card = s.card();
+  s.win = null;
+  s.timers.shift()();
+  assert.ok(s.content.animations.has(STOCK));
+  assert.equal(card.hidden, true);
+  s.now += 800; s.timers.shift()(); s.stock();
+  assert.equal(s.timers.length, 0);
+  const x = setup(); x.layout(); x.locked = true;
+  x.timers.shift()(); x.stock(); assert.equal(x.timers.length, 0);
 });
 
 test("a reused short look loses its overlay when it joins the list", () => {
   const s = setup();
   s.layout(); s.card();
   s.dest = null;
+  s.controller = new Obj("NCNotificationListViewController");
   s.layout(); s.stock();
   s.timers.shift()();
   assert.equal(s.timers.length, 0);
@@ -317,7 +320,6 @@ test("a reused short look loses its overlay when it joins the list", () => {
 
 test("active timer removes stale overlay after state changes without layout", () => {
   for (const change of [
-    s => { s.dest = null; },
     s => { s.controller = new Obj("NCNotificationListViewController"); },
     s => { s.expanded = true; },
     s => { s.critical = true; },
@@ -679,6 +681,65 @@ test("a disappearing native mask preserves mute only during a presentation trans
   assert.equal(s.parent.mask.name,"ExitMask");
   s.now += 800; s.timers.shift()(); s.stock();
   assert.equal(s.parent.mask.name,"ExitMask");
+});
+
+test("a previously confirmed banner temporarily loses its host, blanks stale copy and recovers without releasing stock mute", () => {
+  const s = setup(); s.layout(); const card = s.card();
+  const dest = s.dest; s.dest = null;
+  s.layout(); assert.ok(s.content.animations.has(STOCK));
+  assert.equal(card.hidden, true);
+  assert.equal(s.fields()[1].value, "");
+  assert.match(s.logs.join("\n"), /过渡宿主暂失/);
+  s.dest = dest; s.title.value = "new";
+  s.now += 100; s.layout();
+  assert.equal(s.card(), card); assert.equal(card.hidden, false);
+  assert.equal(s.fields()[1].value, "new");
+  assert.ok(s.content.animations.has(STOCK));
+  s.dest = null; s.layout();
+  s.now += 800; s.timers.shift()(); s.stock();
+});
+
+test("reparenting or removing the owned capsule does not make stock reappear while host is still confirmed", () => {
+  const s = setup(); s.layout(); const card = s.card();
+  const old = s.parent;
+  const fresh = s.win.addSubview_(new View(PARENT));
+  s.root.removeFromSuperview(); fresh.addSubview_(s.root);
+  card.removeFromSuperview();
+  s.timers.shift()();
+  assert.equal(s.card(), card);
+  assert.ok(s.content.animations.has(STOCK));
+  assert.ok(!old.animations.has(SHADOW));
+  assert.ok(fresh.animations.has(SHADOW));
+  s.toggle(false); s.stock();
+  assert.ok(!fresh.animations.has(SHADOW));
+});
+
+test("touch transition reasserts paused stock opacity if native highlight overrides or drops it", () => {
+  const s = setup(); s.layout(); const card = s.card();
+  const first = s.content.animations.get(STOCK);
+  const [x,y] = card.rect;
+  assert.equal(s.inside(s.root,[x+5,y+5],true,new Obj("UIEvent")),true);
+  assert.equal(s.timers.length,2); // regular watch + short touch burst
+  s.content.animations.set("system-highlight", "native");
+  s.content.presentation = new Obj("CALayer", {opacity: () => .8});
+  s.now += 25; s.timers.pop()();
+  assert.notEqual(s.content.animations.get(STOCK),first);
+  assert.equal(s.content.animations.get("system-highlight"),"native");
+  s.content.animations.delete(STOCK);
+  s.now += 55; s.timers.pop()();
+  assert.ok(s.content.animations.has(STOCK));
+  s.expanded = true;
+  s.now += 100; s.timers.pop()();
+  assert.ok(!s.content.animations.has(STOCK));
+  assert.deepEqual(s.root.children,[s.content]);
+  assert.equal(s.content.animations.get("system-highlight"),"native");
+});
+
+test("detached and unconfirmed host never suppress explicit list, lock or expanded view", () => {
+  for (const change of [s=>s.locked=true, s=>s.expanded=true, s=>s.controller=new Obj("NCNotificationListViewController")]) {
+    const s = setup(); s.layout();
+    s.dest=null; s.win=null; change(s); s.layout(); s.stock();
+  }
 });
 
 test("published JinSB package has the current manifest, script and checksum", () => {

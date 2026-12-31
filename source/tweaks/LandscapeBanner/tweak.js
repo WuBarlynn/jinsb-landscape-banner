@@ -71,27 +71,26 @@
       !locked && !showing && !covered;
   }
 
-  function bannerController(root) {
-    const vc = get(root, "_viewControllerForAncestor");
-    // Notification Center and the lock screen use the very same short-look class.
-    // Require a positive destination or presentation match, never guess from dimensions.
-    if (!vc) return null;
+  function bannerContext(root) {
+    const controller = get(root, "_viewControllerForAncestor");
+    // A positive banner match is required to decorate a new view. During
+    // touch/dismissal a previously confirmed view can lose its controller for
+    // a moment. Distinguish that from an explicit list/lock/expanded host.
     const excluded = /NotificationList|CoverSheet|LockScreen|LongLook/;
     let banner = false;
-    for (let c = vc, depth = 0; c && depth < 5; c = get(c, "parentViewController"), depth++) {
+    for (let c = controller, depth = 0; c && depth < 5; c = get(c, "parentViewController"), depth++) {
       const name = String(c.class());
-      if (excluded.test(name)) return null;
+      if (excluded.test(name)) return {controller, vc: null, excluded: true};
       if (is(get(c, "delegate"), DEST) || is(c, "SBNotificationPresentableViewController") ||
           /^(SB|BN|NC).*Banner/.test(name)) banner = true;
     }
-    // A stale controller delegate is not enough if the view has already
-    // moved into a list or lock-screen container. Check both hierarchies.
+    // Still check ancestors if the controller pointer itself is temporarily nil.
     for (let p = root.superview(), depth = 0; p && depth < 10; p = p.superview(), depth++) {
       const name = String(p.class());
-      if (excluded.test(name)) return null;
+      if (excluded.test(name)) return {controller, vc: null, excluded: true};
       if (/^_?(SB|BN|NC).*Banner/.test(name)) banner = true;
     }
-    return banner ? vc : null;
+    return {controller, vc: banner ? controller : null, excluded: false};
   }
 
   function clean(value) {
@@ -312,7 +311,7 @@
       } catch (_) { /* unsupported host shadow must not remove the card */ }
     }
   }
-  function suppressStock(r) {
+  function suppressStock(r, force = false) {
     const own = r.card.layer();
     const stock = (r.root.layer().sublayers() || []).filter(layer => !same(layer, own));
     for (const old of r.muted) {
@@ -320,7 +319,12 @@
     }
     r.muted = stock;
     for (const layer of stock) {
-      if (!layer.animationForKey_(muteKey)) freeze(layer, "opacity", muteKey);
+      // Native touch highlights can install a later opacity animation without
+      // removing our key. Reassert if the presentation actually becomes visible.
+      const opacity = get(get(layer, "presentationLayer"), "opacity");
+      if (force || !layer.animationForKey_(muteKey) || (opacity != null && Number(opacity) > 0.01)) {
+        freeze(layer, "opacity", muteKey);
+      }
     }
     suppressShadows(r);
     const current = r.root.backgroundColor();
@@ -340,7 +344,7 @@
     content.addSubview_(image);
     content.addSubview_(title);
     content.addSubview_(body);
-    return { root, card, glass, nativeCorners, image, title, body, muted: [], shadows: [], preparingUntil: 0, exitHoldUntil: 0, clear: cls("UIColor").clearColor(),
+    return { root, card, glass, nativeCorners, image, title, body, muted: [], shadows: [], preparingUntil: 0, exitHoldUntil: 0, transitionUntil: 0, burst: false, clear: cls("UIColor").clearColor(),
       parents: [], rect: null, dead: false };
   }
   function geometry(bounds, titleWidth, bodyWidth, opts) {
@@ -443,7 +447,7 @@
       }
       r.layout = key;
     }
-    if (!r.rect) {
+    if (!r.rect || !same(card.superview(), root)) {
       root.addSubview_(card);
     } else if (!same(root.subviews().slice(-1)[0], card)) {
       root.bringSubviewToFront_(card);
@@ -498,6 +502,15 @@
     }
     return false;
   }
+  function updateParents(r) {
+    const parent = r.root.superview();
+    if (same(parent, r.parent)) return;
+    r.parent = parent;
+    r.parents = [];
+    for (let p = parent, depth = 0; p && depth < 6; p = p.superview(), depth++) {
+      if (hosts.some(name => is(p, name))) r.parents.push(p);
+    }
+  }
   function holdExit(r, blank = false) {
     if (!r.exitHoldUntil) r.exitHoldUntil = Date.now() + 750;
     if (Date.now() >= r.exitHoldUntil) return false;
@@ -511,6 +524,7 @@
       r.hasIcon = false;
       r.blankWhileExiting = true;
     }
+    updateParents(r);
     suppressStock(r);
     return true;
   }
@@ -556,23 +570,35 @@
       const window = root.window();
       horizontal = landscape(window);
       if (!horizontal) return stop("非横屏");
-      if (!window) return stop("尚未附着窗口", !r && allowPrepare);
-      const vc = bannerController(root);
-      if (!vc) {
-        report("未确认横幅宿主，保留原样");
-        return stop("宿主未就绪", !r && allowPrepare);
-      }
       if (!unlocked()) {
         report("无法确认设备已解锁，保留原样");
         return stop("锁屏状态");
       }
+      const context = bannerContext(root);
+      // Do not keep suppressing any explicitly native context during transition.
+      if (context.excluded || get(context.controller, "isExpanded") || get(root, "isExpanded")) return stop("通知列表或展开");
+      const vc = context.vc;
+      const req = get(context.controller, "notificationRequest");
+      const id = get(req, "sectionIdentifier");
+      if (id === "com.apple.mobiletimer" || get(req, "isCritical")) return stop("原生特殊通知");
+      if (!window) {
+        if (r && !get(r.lastVC, "isExpanded") && holdExit(r, true)) {
+          reason = "退场暂时脱离窗口，保留层压制"; status = "holding"; return status;
+        }
+        return stop("尚未附着窗口", !r && allowPrepare);
+      }
+      if (!vc) {
+        // Do not draw new text in an unconfirmed host. Keep only the old stock
+        // mute briefly (and clear our copy) to cover native transition/reparent.
+        if (r && !get(r.lastVC, "isExpanded") && !presentationGone(root, window) && holdExit(r, true)) {
+          reason = "过渡宿主暂失，保留层压制"; status = "holding"; return status;
+        }
+        report("未确认横幅宿主，保留原样");
+        return stop("宿主未就绪", !r && allowPrepare);
+      }
       const visibility = windowVisibility(root, window);
       const preparing = visibility === "transparent";
       if (visibility === "hidden") return stop("视图隐藏", !r && allowPrepare);
-      const req = get(vc, "notificationRequest");
-      const id = get(req, "sectionIdentifier");
-      if (id === "com.apple.mobiletimer" || get(req, "isCritical") ||
-          get(vc, "isExpanded") || get(root, "isExpanded")) return stop("原生特殊通知");
       // A prepared, never-shown card may wait for the entrance alpha to rise.
       // A previously visible card instead stays muted through the actual exit.
       if (preparing && !(r ? r.preparingUntil > Date.now() : allowPrepare)) {
@@ -586,7 +612,7 @@
       }
       const bounds = root.bounds();
       if (!(bounds[2] >= 140 && bounds[3] >= 24 && bounds[3] <= 190)) {
-        if (r && bounds[3] <= 190 && presentationFading(root, window) && !presentationGone(root, window) && holdExit(r, true)) {
+        if (r && bounds[3] <= 190 && (r.transitionUntil > Date.now() || presentationFading(root, window)) && !presentationGone(root, window) && holdExit(r, true)) {
           reason = "退场尺寸过渡"; status = "holding"; return status;
         }
         return stop("尺寸未就绪", !r && allowPrepare);
@@ -594,7 +620,7 @@
       if (hasMask(root)) {
         // Do not remove the system mask; for an already displayed banner a
         // brief exit mask must not bring the large card back mid-transition.
-        if (r && presentationFading(root, window) && !presentationGone(root, window) && holdExit(r, !readLine(root, r.card, preparing))) {
+        if (r && (r.transitionUntil > Date.now() || presentationFading(root, window)) && !presentationGone(root, window) && holdExit(r, !readLine(root, r.card, preparing))) {
           reason = "短暂退场蒙版"; status = "holding"; return status;
         }
         report("系统已设置蒙版，保留原样");
@@ -624,14 +650,8 @@
       makeAt = Date.now();
       if (!preparing) r.preparingUntil = 0;
       r.exitHoldUntil = 0;
-      const parent = root.superview();
-      if (!same(parent, r.parent)) {
-        r.parent = parent;
-        r.parents = [];
-        for (let p = parent, depth = 0; p && depth < 6; p = p.superview(), depth++) {
-          if (hosts.some(name => is(p, name))) r.parents.push(p);
-        }
-      }
+      r.lastVC = vc;
+      updateParents(r);
       draw(r, line, id, bounds);
       cancelPending(root);
       status = "ready";
@@ -649,7 +669,11 @@
       const total = Date.now() - started;
       // Debug only, bounded, no names or message contents; record actual bridge
       // time rather than speculating whether rendering or gating caused delay.
-      if (settings.debug && horizontal && traceCount < 80 && (first || total > 150)) {
+      const transitioned = !first && status !== "ready" && r && r.lastTrace !== reason;
+      if (r) r.lastTrace = reason;
+      // Active transition logs remain visible even after initial retries filled
+      // the ordinary trace budget. No copied content or identifiers logged.
+      if (settings.debug && horizontal && ((traceCount < 80 && (first || total > 150)) || transitioned)) {
         traceCount++;
         const phases = gateAt ? " 判定=" + (gateAt-started) + "ms 读可见内容=" + ((lineAt || gateAt)-gateAt) +
           "ms 创建=" + ((makeAt || lineAt)-lineAt) + "ms 排版=" + (makeAt ? Date.now()-makeAt : 0) + "ms" : "";
@@ -658,8 +682,31 @@
     }
   }
 
+  // Touch highlight / dismissal may replace native sublayers or animations
+  // after hit testing returns. Run a bounded, short burst on that one known
+  // banner rather than changing any native gesture or globally hooking layers.
+  function guardTransition(r) {
+    if (r.dead || !enabled) return;
+    r.transitionUntil = Date.now() + 750;
+    if (r.burst) return;
+    r.burst = true;
+    const delays = [0.025, 0.055, 0.10, 0.18];
+    let i = 0;
+    function step() {
+      if (r.dead || !enabled) { r.burst = false; return; }
+      const status = refresh(r.root, false, "触摸/退场跟踪");
+      // A native highlight can overwrite the existing paused opacity even
+      // before presentation opacity reflects it. Reassert once on the burst.
+      if (!r.dead && status === "ready" && i === 1) {
+        try { suppressStock(r, true); } catch (_) {}
+      }
+      if (!r.dead && enabled && i < delays.length) after(delays[i++], step);
+      else r.burst = false;
+    }
+    after(delays[i++], step);
+  }
   // Keep the system's animations and recognizers while shrinking its hit area.
-  function inside(view, orig, point) {
+  function inside(view, orig, point, event) {
     const original = orig();
     if (!original || !enabled || !active.size) return original;
     try {
@@ -671,7 +718,10 @@
         const p = same(view, r.root) ? point : r.root.convertPoint_fromView_(point, view);
         const [x, y, w, h] = r.rect;
         if (!p || !Number.isFinite(p[0]) || !Number.isFinite(p[1])) return original;
-        if (p[0] >= x && p[0] < x + w && p[1] >= y && p[1] < y + h) return original;
+        if (p[0] >= x && p[0] < x + w && p[1] >= y && p[1] < y + h) {
+          if (event) guardTransition(r);
+          return original;
+        }
       }
       return matched ? false : original;
     } catch (_) { return original; }
@@ -687,8 +737,8 @@
       // refresh() checks both hierarchies, locks, masks, expansion and visible
       // text, and draw() reuses the card and its unchanged geometry.
       try {
-        if (!same(r.card.superview(), r.root) ||
-            !same(r.parent, r.root.superview())) return remove(r);
+        // refresh revalidates changes to parent/window instead of revealing stock
+        // just because UIKit temporarily reparents the already-known banner.
         refresh(r.root, false, "存续检查");
         if (!r.dead && enabled) watch(r);
       } catch (_) { remove(r); }
@@ -719,6 +769,14 @@
   }
   for (const selector of ["viewWillAppear:", "viewDidLayoutSubviews", "viewDidAppear:"])
     install("NCNotificationShortLookViewController", selector, (vc, orig) => controllerLayout(vc, orig, selector));
+  for (const selector of ["viewWillDisappear:", "viewDidDisappear:"]) {
+    install("NCNotificationShortLookViewController", selector, (vc, orig) => {
+      const root = get(vc, "viewForPreview") || get(vc, "viewIfLoaded");
+      const r = root && record(root);
+      orig();
+      if (r && !r.dead) { guardTransition(r); refresh(root, false, selector); }
+    });
+  }
   const targets = [SHORT, ...hosts].filter(name => install(name, "pointInside:withEvent:", inside));
   function info() {
     report("iOS " + device.system + "，触摸适配 " + targets.join(", "));
