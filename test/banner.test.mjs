@@ -11,6 +11,8 @@ const config = JSON.parse(read(dir + "package.json"));
 const SHORT = "NCNotificationShortLookView";
 const PARENT = "NCNotificationViewControllerView";
 const VC = SHORT + "Controller";
+const SHADOW = "com.wubarlynn.landscape-banner.shadow";
+const STOCK = "com.wubarlynn.landscape-banner.stock";
 
 class Obj {
   constructor(name, methods = {}) { this.name = name; Object.assign(this, methods); }
@@ -32,7 +34,8 @@ class View extends Obj {
       mask: () => this.mask, sublayers: () => this.children.map(v => v.shape),
       animationForKey_: key => this.animations.get(key),
       addAnimation_forKey_: (a, key) => this.animations.set(key, a),
-      removeAnimationForKey_: key => this.animations.delete(key)
+      removeAnimationForKey_: key => this.animations.delete(key),
+      presentationLayer: () => this.presentation || null
     });
     this.rect = [0, 0, 480, 86];
     this.mask = null;
@@ -124,7 +127,9 @@ function setup(glass = "available") {
     CABasicAnimation: { animationWithKeyPath_: path => ({
       path, setFromValue_(v) { this.from = v; }, setToValue_(v) { this.to = v; },
       setDuration_(v) { this.duration = v; }, setSpeed_(v) { this.speed = v; },
-      setTimeOffset_(v) { this.offset = v; }
+      setTimeOffset_(v) { this.offset = v; },
+      setFillMode_(v) { this.fill = v; },
+      setRemovedOnCompletion_(v) { this.removed = v; }
     }) },
     UIFont: { systemFontOfSize_: n => n, boldSystemFontOfSize_: n => n },
     UIImage: new Obj("Image", { systemImageNamed_: () => "bell",
@@ -150,6 +155,8 @@ function setup(glass = "available") {
   };
   state.layout = () => state.call(root, "layoutSubviews");
   state.appear = () => state.call(vc, "viewDidAppear:");
+  state.willAppear = () => state.call(vc, "viewWillAppear:");
+  state.controllerLayout = () => state.call(vc,"viewDidLayoutSubviews");
   state.inside = (view, point, answer = true) => state.call(view, "pointInside:withEvent:", answer, point);
   state.card = () => {
     assert.equal(root.mask, null);
@@ -161,6 +168,8 @@ function setup(glass = "available") {
     assert.equal(root.mask, null);
     assert.deepEqual(root.children, [content]);
     assert.equal(content.animations.size, 0);
+    assert.ok(!root.animations.has(SHADOW));
+    assert.ok(!parent.animations.has(SHADOW));
   };
   return state;
 }
@@ -184,7 +193,7 @@ test("landscape creates one native regular glass capsule with dynamic text in it
     assert.match(s.logs.join(" "), /已启用原生液态玻璃/);
     assert.equal(card.interactive, false);
     assert.equal(card.rect[3], 30);
-    assert.ok(card.rect[2] <= 340);
+    assert.ok(card.rect[2] <= 400);
     assert.equal(s.root.mask, null);
     assert.equal(icon.image, "test.chat");
     assert.equal(title.value, "小林");
@@ -213,9 +222,12 @@ test("banner ancestor fallback, visible late, switch off and on, rotation with n
   s.dest = null;
   s.parent.name = "SBBannerContainerView";
   s.win.opacity = 0;
-  s.layout(); s.stock();
+  s.layout(); const prepared = s.card();
+  assert.ok(s.content.animations.has(STOCK));
+  s.timers.shift()();
+  assert.equal(s.card(), prepared);
   s.win.opacity = 1;
-  s.appear(); s.card();
+  s.appear(); assert.equal(s.card(), prepared);
   s.toggle(false); s.stock();
   s.toggle(true); s.card();
   s.orientation = 1;
@@ -248,7 +260,7 @@ test("bound changes, long text, live preferences, in-place replacement", () => {
   s.body.value = "测试".repeat(500);
   s.layout();
   const card = s.card();
-  assert.equal(card.rect[2], 340);
+  assert.equal(card.rect[2], 400);
   s.prefs.width = 200; s.prefs.height = 100; s.prefs.appearance = "深色";
   s.change();
   assert.deepEqual(card.rect, [130, 0, 220, 40]);
@@ -411,7 +423,7 @@ test("glass hides stock layers without changing text visibility or disturbing ot
   assert.deepEqual([pause.path, pause.from, pause.to, pause.speed], ["opacity", 0, 0, 0]);
   assert.equal(s.root.color.a, 0);
   assert.equal(s.content.alpha(), 1);
-  assert.equal(s.root.animations.size, 0);
+  assert.equal(s.root.animations.get(SHADOW).path, "shadowOpacity");
   assert.equal(s.card().animations.size, 0);
   const late = s.root.addSubview_(new View("Backdrop"));
   s.layout();
@@ -433,6 +445,100 @@ test("a system background change during presentation survives removal", () => {
   s.toggle(false);
   s.stock();
   assert.equal(s.root.color, update);
+});
+
+test("will-appear stages the glass while the host is transparent; hidden, locked and redacted stay native", () => {
+  const s = setup();
+  s.win.opacity = 0;
+  s.root.opacity = 0;
+  s.willAppear();
+  const card = s.card();
+  assert.equal(s.content.animations.get(STOCK).fill, "both");
+  assert.equal(s.content.animations.get(STOCK).removed, false);
+  s.root.opacity = 1;
+  s.win.opacity = 1;
+  s.controllerLayout();
+  assert.equal(s.card(), card);
+  for (const change of [s => { s.win.hidden = true; }, s => { s.locked = true; },
+                       s => { s.content.hidden = true; }, s => { s.expanded = true; }]) {
+    const x = setup();
+    x.win.opacity = 0;
+    change(x);
+    x.willAppear(); x.stock();
+  }
+});
+
+test("native full-size shadows are suppressed on the short look and known host only and restored on expansion", () => {
+  const s = setup();
+  s.root.animations.set("native-shadow", "system");
+  s.parent.animations.set("native-long-press", "system");
+  s.layout();
+  const shadow = s.root.animations.get(SHADOW);
+  assert.equal(shadow.path, "shadowOpacity");
+  assert.deepEqual([shadow.from, shadow.to, shadow.fill], [0,0,"both"]);
+  assert.equal(s.parent.animations.get(SHADOW).path, "shadowOpacity");
+  assert.equal(s.win.animations.has(SHADOW), false);
+  assert.equal(s.card().animations.has(SHADOW), false);
+  // A system long-press animation may add its shadow again. Refresh reasserts
+  // the paused shadow, without deleting or replacing the native key.
+  s.root.presentation = new Obj("CALayer", {shadowOpacity: () => 0.75});
+  s.layout();
+  assert.notEqual(s.root.animations.get(SHADOW), shadow);
+  assert.equal(s.root.animations.get("native-shadow"), "system");
+  s.expanded = true; s.layout(); s.stock();
+  assert.equal(s.parent.animations.get("native-long-press"), "system");
+  assert.equal(s.root.animations.get("native-shadow"), "system");
+});
+
+test("notification custom avatar image beats app icon fallback, skips hidden avatar and media thumbnail", () => {
+  const s = setup();
+  const app = new Obj("UIImage"), avatar = new Obj("UIImage"), attachment = new Obj("UIImage");
+  s.content.subordinateIcon = () => app;
+  s.content.prominentIcon = () => avatar;
+  s.layout();
+  assert.equal(s.fields()[0].image, avatar);
+  delete s.content.prominentIcon;
+  const profile = s.content.addSubview_(new View("NCNotificationAvatarView"));
+  const v = profile.addSubview_(new View("UIImageView"));
+  v.rect = [0,0,32,32]; v.image = () => avatar;
+  const thumb = s.content.addSubview_(new View("NotificationThumbnailView"));
+  const t = thumb.addSubview_(new View("UIImageView"));
+  t.rect = [0,0,32,32]; t.image = () => attachment;
+  s.layout(); assert.equal(s.fields()[0].image, avatar);
+  profile.hidden = true;
+  s.layout(); assert.equal(s.fields()[0].image, app);
+  delete s.content.subordinateIcon;
+  s.layout(); assert.equal(s.fields()[0].image, "test.chat");
+  assert.equal(s.rawReads, 0);
+});
+
+test("custom avatar in an adjacent notification header is preferred without copying header text", () => {
+  const s = setup();
+  const app = new Obj("UIImage"), avatar = new Obj("UIImage");
+  s.content.subordinateIcon = () => app;
+  s.content.prominentIcon = () => "unexpected bridge value";
+  const header = s.root.addSubview_(new View("NCNotificationHeaderContentView"));
+  const profile = header.addSubview_(new View("NCNotificationContactAvatarView"));
+  const image = profile.addSubview_(new View("UIImageView"));
+  image.rect=[0,0,36,36]; image.image=()=>avatar;
+  header.addSubview_(new View("UILabel", "Header text should not be copied"));
+  s.layout();
+  assert.equal(s.fields()[0].image, avatar);
+  assert.equal(s.fields()[1].value, "小林");
+  assert.doesNotMatch(s.fields()[2].value, /Header text/);
+  header.hidden=true;
+  s.layout(); assert.equal(s.fields()[0].image, app);
+});
+
+test("short notification has extra horizontal space; width remains capped by preference and host", () => {
+  const s = setup();
+  s.title.value = "Hi"; s.body.value = "";
+  s.layout();
+  assert.ok(s.card().rect[2] >= 180);
+  assert.ok(s.fields()[0].rect[0] >= 10);
+  s.prefs.width=220; s.title.value="Very long message".repeat(15);
+  s.change(); assert.equal(s.card().rect[2],220);
+  s.root.rect[2]=160; s.layout(); assert.equal(s.card().rect[2],160);
 });
 
 test("published JinSB package has the current manifest, script and checksum", () => {

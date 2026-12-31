@@ -19,7 +19,7 @@
     }
     return {
       height: number("height", 30, 24, 40),
-      width: number("width", 340, 220, 520),
+      width: number("width", 400, 220, 600),
       appearance: pref("appearance") || "跟随系统",
       body: pref("showBody") == null || !!pref("showBody"),
       debug: !!pref("diagnostics")
@@ -39,8 +39,10 @@
   const classes = new Map();
   function is(obj, name) {
     if (!obj) return false;
-    if (!classes.has(name)) classes.set(name, cls(name));
-    return !!classes.get(name) && !!obj.isKindOfClass_(name);
+    try {
+      if (!classes.has(name)) classes.set(name, cls(name));
+      return !!classes.get(name) && !!obj.isKindOfClass_(name);
+    } catch (_) { return false; }
   }
   // JinSB may return different JS proxies for the same UIView.
   function same(a, b) {
@@ -94,38 +96,84 @@
   function visible(view) {
     return !view.isHidden() && Number(view.alpha()) > 0.01;
   }
-  // A view can still report a window when a parent is transparent or hidden.
-  // Do not show or retain a copy of text in that case.
-  function visibleInWindow(root, win) {
+  // An alpha-zero ancestor during the system entrance transition is not the
+  // same as hidden/redacted notification content. Prepare before the first
+  // visible frame, but never prepare on an explicitly hidden hierarchy.
+  function windowVisibility(root, win) {
+    let transparent = false;
     for (let v = root, depth = 0; v && depth < 32; v = v.superview(), depth++) {
-      if (!visible(v)) return false;
-      if (same(v, win)) return true;
+      if (v.isHidden()) return "hidden";
+      if (!(Number(v.alpha()) > 0.01)) transparent = true;
+      if (same(v, win)) return transparent ? "transparent" : "visible";
     }
-    return false;
+    return "hidden";
+  }
+  // Use native image objects or the actual visible icon view, not a request's
+  // contents, attachments, URLs, or an app icon if a custom icon is available.
+  function iconImage(value, root) {
+    if (is(value, "UIImage")) return value;
+    if (!is(value, "UIImageView") || !visible(value)) return null;
+    let attached = false;
+    for (let v = value, depth = 0; v && depth < 16; v = get(v, "superview"), depth++) {
+      if (same(v, root)) { attached = true; break; }
+      if (!visible(v)) return null;
+    }
+    if (!attached) return null;
+    const b = value.bounds();
+    if (!(b[2] >= 12 && b[3] >= 12 && b[2] <= 120 && b[3] <= 120 &&
+          b[2] / b[3] >= 0.65 && b[2] / b[3] <= 1.55)) return null;
+    const img = get(value, "image");
+    return is(img, "UIImage") ? img : null;
   }
   // Inspect only text actually rendered in the content subtree. In particular,
   // never use notificationRequest.content, bulletin or accessibility descriptions.
-  function readLine(root, overlay) {
-    let icon = null;
+  function readLine(root, overlay, preparing) {
+    let icon = null, iconPriority = -1;
     const lines = [];
     let budget = 60;
-    function visit(v, depth) {
-      if (!v || depth > 8 || --budget < 0 || same(v, overlay) || !visible(v)) return;
+    function offer(value, priority) {
+      if (priority <= iconPriority) return;
+      const img = iconImage(value, root);
+      if (img) { icon = img; iconPriority = priority; }
+    }
+    const excluded = /DateLabel|RelativeDate|Timestamp|Thumbnail|Attachment|Accessory|Outgoing|ActionButton|Badge/i;
+    const custom = /Avatar|Contact|Sender|Person|Profile|ProminentIcon|PrimaryIcon/i;
+    const iconContainer = /NotificationIcon|IconView|IconContainer|Header/i;
+    function inspectIcons(v) {
+      // An existing icon view is authoritative about its visibility. Only
+      // fall back to a native image property if that view accessor is absent.
+      for (const [viewKey, imageKey, priority] of [
+        ["avatarImageView", "avatarImage", 100], ["contactImageView", "contactIcon", 100],
+        ["prominentIconView", "prominentIcon", 80], ["primaryIconView", "primaryIcon", 80],
+        ["subordinateIconView", "subordinateIcon", 20]
+      ]) {
+        const iconView = get(v, viewKey);
+        offer(iconView || get(v, imageKey), priority);
+      }
+    }
+    function visit(v, depth, context, iconsOnly = false) {
+      if (!v || depth > 8 || --budget < 0 || same(v, overlay) || !visible(v) ||
+          (iconsOnly && same(v, content))) return;
       const name = String(v.class());
-      if (/DateLabel|RelativeDate|Timestamp|Thumbnail|Accessory|Outgoing|ActionButton/.test(name)) return;
+      if (excluded.test(name)) return;
       if (is(v, "UILabel") || is(v, "UITextView")) {
+        if (iconsOnly) return;
         const bounds = v.bounds();
         if (!(bounds[2] > 0 && bounds[3] > 0)) return;
         const text = clean(v.text());
         if (text && !lines.includes(text)) lines.push(text);
         return;
       }
-      if (!icon && (is(v, "NCNotificationSeamlessContentView") || is(v, "NCNotificationContentView"))) {
-        icon = get(v, "subordinateIcon") || get(v, "prominentIcon");
+      const priority = custom.test(name) ? 100 : iconContainer.test(name) ? 65 : context;
+      if (is(v, "UIImageView")) {
+        if (priority > 0) offer(v, priority);
+        return;
       }
+      if (is(v, "NCNotificationSeamlessContentView") || is(v, "NCNotificationContentView") ||
+          is(v, SHORT) || /Notification.*Header/i.test(name)) inspectIcons(v);
       for (const child of v.subviews()) {
         if (budget <= 0) break;
-        visit(child, depth + 1);
+        visit(child, depth + 1, priority, iconsOnly);
       }
     }
     const content = get(root, "notificationContentView") || get(root, "_notificationContentView");
@@ -134,9 +182,23 @@
       for (let p = content.superview(); p && !same(p, root); p = p.superview()) {
         if (!visible(p)) return null;
       }
-      visit(content, 0);
+      visit(content, 0, 0);
+      // Some newer layouts place the actual sender avatar beside, rather than
+      // inside, notificationContentView. Do a bounded icon-only walk outside
+      // that subtree; never collect extra text from chrome or attachments.
+      if (iconPriority < 100) {
+        inspectIcons(root);
+        for (const child of root.subviews()) {
+          if (budget <= 0) break;
+          visit(child, 1, 0, true);
+        }
+      }
+    } else if (preparing && !visible(root)) {
+      // The root itself may be transparent before presentation. Its rendered
+      // content descendants must still pass the same visibility checks.
+      for (const child of root.subviews()) visit(child, 1, 0);
     } else {
-      visit(root, 0);
+      visit(root, 0, 0);
     }
     if (!lines.length) return null;
     return { title: lines[0], body: settings.body ? lines.slice(1, 4).join(" · ") : "", icon };
@@ -197,11 +259,54 @@
   // UIVisualEffectView is unsupported. Only suppress the stock layers'
   // presentation, leaving their model values, layout and hit testing intact.
   const muteKey = "com.wubarlynn.landscape-banner.stock";
+  const shadowKey = "com.wubarlynn.landscape-banner.shadow";
   function hasMask(view) {
     for (let v = view; v; v = v.superview()) {
       if (v.maskView() || v.layer().mask()) return true;
     }
     return false;
+  }
+  // A paused constant animation is immediate and leaves the system model
+  // values intact, including layout/accessibility and its own animations.
+  function freeze(layer, path, key) {
+    const pause = cls("CABasicAnimation").animationWithKeyPath_(path);
+    pause.setFromValue_(0);
+    pause.setToValue_(0);
+    pause.setDuration_(1);
+    pause.setSpeed_(0);
+    pause.setTimeOffset_(0.5);
+    pause.setFillMode_("both");
+    pause.setRemovedOnCompletion_(false);
+    layer.addAnimation_forKey_(pause, key);
+  }
+  function releaseShadow(r, layer) {
+    // There may be more than one short-look in a known banner host.
+    for (const other of active) {
+      if (other !== r && other.shadows.some(l => same(l, layer))) return;
+    }
+    layer.removeAnimationForKey_(shadowKey);
+  }
+  function suppressShadows(r) {
+    const views = [r.root, ...r.parents];
+    for (let p = r.root.superview(), depth = 0; p && depth < 6; p = p.superview(), depth++) {
+      if (/^_?(SB|BN|NC).*Banner/i.test(String(p.class())) && !views.some(v => same(v, p))) views.push(p);
+    }
+    const layers = views.map(v => v.layer()).filter(Boolean);
+    report("阴影适配 " + views.map(v => String(v.class())).join(", "));
+    for (const old of r.shadows) {
+      if (!layers.some(l => same(old, l))) releaseShadow(r, old);
+    }
+    r.shadows = layers;
+    for (const layer of layers) {
+      // Do not touch the capsule's own glass material/shadow. Only the known
+      // short-look and banner hosts can produce the old full-size shadow.
+      // If a new native long-press animation overtakes suppression, reapply.
+      try {
+        const presentation = get(layer, "presentationLayer");
+        const showed = Number(get(presentation, "shadowOpacity")) > 0.01;
+        if (!layer.animationForKey_(shadowKey) || showed) freeze(layer, "shadowOpacity", shadowKey);
+      } catch (_) { /* unsupported host shadow must not remove the card */ }
+    }
   }
   function suppressStock(r) {
     const own = r.card.layer();
@@ -211,16 +316,9 @@
     }
     r.muted = stock;
     for (const layer of stock) {
-      if (layer.animationForKey_(muteKey)) continue;
-      // Freeze a constant value instead of running a repeating animation.
-      const pause = cls("CABasicAnimation").animationWithKeyPath_("opacity");
-      pause.setFromValue_(0);
-      pause.setToValue_(0);
-      pause.setDuration_(1);
-      pause.setSpeed_(0);
-      pause.setTimeOffset_(0.5);
-      layer.addAnimation_forKey_(pause, muteKey);
+      if (!layer.animationForKey_(muteKey)) freeze(layer, "opacity", muteKey);
     }
+    suppressShadows(r);
     const current = r.root.backgroundColor();
     if (current && !same(current, r.clear)) {
       r.background = current;
@@ -238,16 +336,16 @@
     content.addSubview_(image);
     content.addSubview_(title);
     content.addSubview_(body);
-    return { root, card, glass, nativeCorners, image, title, body, muted: [], clear: cls("UIColor").clearColor(),
+    return { root, card, glass, nativeCorners, image, title, body, muted: [], shadows: [], preparingUntil: 0, clear: cls("UIColor").clearColor(),
       parents: [], rect: null, dead: false };
   }
   function geometry(bounds, titleWidth, bodyWidth, opts) {
     const height = Math.min(opts.height, Math.floor(bounds[3]));
     const size = Math.min(24, height - 8);
-    const left = Math.ceil((height - size) / 2) + 2;
-    const start = left + size + 7, gap = 7, right = 12;
+    const left = Math.ceil((height - size) / 2) + 8;
+    const start = left + size + 9, gap = 9, right = 20;
     const total = start + titleWidth + (bodyWidth ? gap + bodyWidth : 0) + right;
-    const width = Math.min(opts.width, Math.floor(bounds[2]), Math.max(124, Math.ceil(total)));
+    const width = Math.min(opts.width, Math.floor(bounds[2]), Math.max(180, Math.ceil(total)));
     const available = width - start - right;
     const titleLimit = Math.max(Math.floor(available * 0.43), available - gap - Math.ceil(bodyWidth));
     const first = bodyWidth ? Math.min(Math.ceil(titleWidth), titleLimit) : available;
@@ -332,6 +430,9 @@
     for (const layer of r.muted) {
       try { layer.removeAnimationForKey_(muteKey); } catch (_) {}
     }
+    for (const layer of r.shadows) {
+      try { releaseShadow(r, layer); } catch (_) {}
+    }
     try {
       if (r.background && same(r.root.backgroundColor(), r.clear)) r.root.setBackgroundColor_(r.background);
     } catch (_) {}
@@ -340,7 +441,7 @@
     for (const r of active) if (same(root, r.root)) return r;
     return null;
   }
-  function refresh(root) {
+  function refresh(root, allowPrepare = false) {
     if (updating) return;
     updating = true;
     let r;
@@ -357,7 +458,9 @@
         report("无法确认设备已解锁，保留原样");
         return remove(r);
       }
-      if (!visibleInWindow(root, window)) return remove(r);
+      const visibility = windowVisibility(root, window);
+      const preparing = visibility === "transparent";
+      if (visibility === "hidden" || (preparing && !(r ? r.preparingUntil > Date.now() : allowPrepare))) return remove(r);
       const req = get(vc, "notificationRequest");
       const id = get(req, "sectionIdentifier");
       if (id === "com.apple.mobiletimer" || get(req, "isCritical") ||
@@ -368,7 +471,7 @@
         report("系统已设置蒙版，保留原样");
         return remove(r);
       }
-      const line = readLine(root, r && r.card);
+      const line = readLine(root, r && r.card, preparing);
       if (!line) {
         report("未发现可见文字，保留原样");
         return remove(r);
@@ -376,9 +479,11 @@
       if (!r) {
         if (active.size >= 4) remove(active.values().next().value);
         r = makeRecord(root);
+        if (preparing) { r.preparingUntil = Date.now() + 1500; report("首次显示前预排版"); }
         active.add(r);
         watch(r);
       }
+      if (!preparing) r.preparingUntil = 0;
       const parent = root.superview();
       if (!same(parent, r.parent)) {
         r.parent = parent;
@@ -434,7 +539,7 @@
   function onLayout(root, orig) {
     orig();
     if (!enabled || updating) return;
-    refresh(root);
+    refresh(root, true);
   }
   function refreshActive() {
     for (const r of Array.from(active)) refresh(r.root);
@@ -447,12 +552,15 @@
     return;
   }
   install(SHORT, "didMoveToWindow", onLayout);
-  // The window may still be transparent during the very first layout.
-  install("NCNotificationShortLookViewController", "viewDidAppear:", (vc, orig) => {
+  // Prepare immediately after the will-appear / layout callback, even before
+  // the ancestor's alpha rises. The did-appear hook is the final fallback.
+  function controllerLayout(vc, orig) {
     orig();
-    const root = get(vc, "viewForPreview");
-    if (is(root, SHORT)) refresh(root);
-  });
+    const root = get(vc, "viewForPreview") || get(vc, "viewIfLoaded");
+    if (is(root, SHORT)) refresh(root, true);
+  }
+  for (const selector of ["viewWillAppear:", "viewDidLayoutSubviews", "viewDidAppear:"])
+    install("NCNotificationShortLookViewController", selector, controllerLayout);
   const targets = [SHORT, ...hosts].filter(name => install(name, "pointInside:withEvent:", inside));
   function info() {
     report("iOS " + device.system + "，触摸适配 " + targets.join(", "));
